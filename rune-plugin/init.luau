@@ -8,6 +8,7 @@ local ui = require("@opencode/ui")
 
 local RPC_ID = "openkaban.board"
 local DRAG_GROUP = "openkaban.cards"
+local ALL_PROJECTS = "__all"
 
 type Column = { id: string, title: string, border: string?, fill: string? }
 
@@ -42,16 +43,23 @@ return plugin.defineWindow(function(ctx)
     local Server = ctx:GetService("Server")
     local Dialog = ctx:GetService("Dialog")
     local Layout = ctx:GetService("Layout")
+    local Store = ctx:GetService("Store")
     local Toast = ctx:GetService("Toast")
 
     local changed = ctx:CreateSignal()
+    local scopeStore = Store:Value("scope", ALL_PROJECTS)
+    local scope: string = scopeStore:Get()
+    if scope == "" then scope = ALL_PROJECTS end
     local boards: { [string]: any } = {}
+    local projects: { any } = {}
     local loading: { [string]: boolean } = {}
     local pending: { [string]: boolean } = {}
     local errors: { [string]: string? } = {}
     local lastTry: { [string]: number } = {}
     local currentDir = ""
     local alive = true
+    local refreshingProjects = false
+    local projectsLoaded = false
 
     ctx.Disposing:Connect(function()
         alive = false
@@ -85,6 +93,20 @@ return plugin.defineWindow(function(ctx)
         return body
     end
 
+    local function projectName(directory: string): string
+        for _, project in projects do
+            if project.directory == directory then return tostring(project.name) end
+        end
+        local name = directory:gsub("[\\/]+$", ""):match("[^\\/]+$")
+        return name or directory
+    end
+
+    local function routedDirectory(): string
+        local session = Sessions:Routed()
+        if session and session.directory then return session.directory end
+        return currentDir
+    end
+
     local function refresh(directory: string)
         if directory == "" then return end
         if loading[directory] then
@@ -111,6 +133,63 @@ return plugin.defineWindow(function(ctx)
         end)
     end
 
+    local function collectDirectories(): { string }
+        local set: { [string]: boolean } = {}
+        local routed = routedDirectory()
+        if routed ~= "" then set[routed] = true end
+        local ok, list = pcall(function()
+            return Sessions:List({ server = "*" })
+        end)
+        if ok and list then
+            for _, session in list do
+                if session.directory and session.directory ~= "" then set[session.directory] = true end
+            end
+        end
+        for directory in boards do set[directory] = true end
+        local result: { string } = {}
+        for directory in set do table.insert(result, directory) end
+        table.sort(result)
+        return result
+    end
+
+    local function applyProjects(result: any)
+        if result and type(result.projects) == "table" then
+            projects = result.projects
+            table.sort(projects, function(a, b)
+                return tostring(a.name):lower() < tostring(b.name):lower()
+            end)
+            for _, project in projects do
+                if project.exists then refresh(project.directory) end
+            end
+        end
+        projectsLoaded = true
+        changed:Fire()
+    end
+
+    local function refreshProjects()
+        if refreshingProjects then return end
+        refreshingProjects = true
+        task.spawn(function()
+            local directories = collectDirectories()
+            if #directories == 0 then
+                projects = {}
+                projectsLoaded = true
+                refreshingProjects = false
+                changed:Fire()
+                return
+            end
+            local result, err = call(directories[1], "projects", { directories = directories })
+            if result then
+                applyProjects(result)
+            else
+                errors[directories[1]] = err
+                projectsLoaded = true
+            end
+            refreshingProjects = false
+            changed:Fire()
+        end)
+    end
+
     local function ensure(directory: string)
         if directory == "" or boards[directory] or loading[directory] then return end
         local last = lastTry[directory] or 0
@@ -126,19 +205,63 @@ return plugin.defineWindow(function(ctx)
             return nil
         end
         refresh(input.directory)
+        refreshProjects()
         return result
     end
 
-    local function routedDirectory(): string
-        local session = Sessions:Routed()
-        if session and session.directory then return session.directory end
-        return currentDir
+    local function currentScope(): string
+        if scope == "" or scope == ALL_PROJECTS then return "" end
+        for _, project in projects do
+            if project.directory == scope then
+                if project.exists then return scope end
+                return ""
+            end
+        end
+        return scope
     end
 
-    local function needsFor(directory: string): number
-        local board = boards[directory]
-        if board and board.counts then return board.counts.needs_review or 0 end
-        return 0
+    local function targetDirectory(): string
+        local active = currentScope()
+        if active ~= "" then return active end
+        local routed = routedDirectory()
+        if routed ~= "" then return routed end
+        for _, project in projects do
+            if project.exists then return project.directory end
+        end
+        return ""
+    end
+
+    local function scopeBoards(): { any }
+        local result: { any } = {}
+        local active = currentScope()
+        if active ~= "" then
+            if boards[active] then table.insert(result, boards[active]) end
+            return result
+        end
+        for _, project in projects do
+            if project.exists and boards[project.directory] then
+                table.insert(result, boards[project.directory])
+            end
+        end
+        return result
+    end
+
+    local function aggregateCounts(list: { any }): any
+        local counts = { inbox = 0, ready = 0, in_progress = 0, needs_review = 0, blocked = 0, done = 0, cancelled = 0 }
+        for _, board in list do
+            if board.counts then
+                for key, value in board.counts do counts[key] = (counts[key] or 0) + (value or 0) end
+            end
+        end
+        return counts
+    end
+
+    local function needsAll(): number
+        local total = 0
+        for _, project in projects do
+            if project.exists then total += project.needsReview or 0 end
+        end
+        return total
     end
 
     local function enable(directory: string)
@@ -146,22 +269,46 @@ return plugin.defineWindow(function(ctx)
         if result then Toast:Success("OpenKaban", "Enabled for this project.") end
     end
 
+    local function chooseProject(title: string): string
+        local options: { any } = {}
+        for _, project in projects do
+            if project.exists then
+                table.insert(options, { value = project.directory, label = tostring(project.name) })
+            end
+        end
+        if #options == 1 then return tostring(options[1].value) end
+        if #options == 0 then return "" end
+        local value = Dialog:SelectAsync({ title = title, body = "Choose the project board.", options = options })
+        return if value then tostring(value) else ""
+    end
+
     local function addTask(directory: string)
+        local target = directory
+        if target == "" or currentScope() == "" then
+            local chosen = chooseProject("New OpenKaban task")
+            if chosen ~= "" then target = chosen end
+        end
+        if target == "" then
+            Toast:Info("OpenKaban", "Enable a project first.")
+            return
+        end
         local title = Dialog:PromptAsync({
             title = "New OpenKaban task",
-            body = "It lands in Inbox. The planner will triage it.",
+            body = "It lands in Inbox on " .. projectName(target) .. ". The planner will triage it.",
             placeholder = "What needs doing?",
             confirmLabel = "Add",
         })
         if not title then return end
         local value = trim(title)
         if value == "" then return end
-        local result = perform("create", { directory = directory, title = value })
+        local result = perform("create", { directory = target, title = value })
         if result then Toast:Success("OpenKaban", "Task added to Inbox.") end
     end
 
     local function triage(directory: string)
-        local result = perform("triage", { directory = directory })
+        local target = if directory ~= "" then directory else targetDirectory()
+        if target == "" then return end
+        local result = perform("triage", { directory = target })
         if result then
             if result.started then
                 Toast:Success("OpenKaban", "Planner session started.")
@@ -232,22 +379,25 @@ return plugin.defineWindow(function(ctx)
         if result then Toast:Success("OpenKaban", "Answer sent.") end
     end
 
-    local function viewTask(task: any)
+    local function viewTask(task: any, directory: string)
+        local extra = projectName(directory)
         Dialog:AlertAsync({
             title = tostring(task.id) .. " · " .. tostring(task.title),
-            body = tostring(task.body or task.goal or ""),
+            body = extra .. "\n\n" .. tostring(task.body or task.goal or ""),
             okLabel = "Close",
         })
     end
 
-    local function columnNode(view: any, directory: string, column: any, items: { any }): any
+    local function columnNode(view: any, column: any, items: { any }): any
         local children: { any } = {
             ui.row({ w = "full", justify = "between", gap = 6 }, {
                 ui.text(column.title, { size = 10, weight = "semibold", wrap = true, color = column.border or "text-base" }),
                 ui.text(tostring(#items), { size = 10, color = "text-weak" }),
             }),
         }
-        for _, task in items do
+        for _, item in items do
+            local task = item.task
+            local directory = item.directory
             local cardChildren: { any } = {
                 ui.row({ w = "full", justify = "between", gap = 4 }, {
                     ui.text(tostring(task.id), { size = 9, color = "text-weak", mono = true }),
@@ -257,8 +407,11 @@ return plugin.defineWindow(function(ctx)
                         color = priorityColor(task.priority or 2),
                     }),
                 }),
-                ui.text(tostring(task.title), { size = 11, weight = "medium", wrap = true }),
             }
+            if currentScope() == "" then
+                table.insert(cardChildren, ui.text(tostring(item.project), { size = 9, color = "text-weak", truncate = true }))
+            end
+            table.insert(cardChildren, ui.text(tostring(task.title), { size = 11, weight = "medium", wrap = true }))
             if task.status == "needs_review" and task.review and task.review.question then
                 table.insert(cardChildren, ui.text(tostring(task.review.question), {
                     size = 11,
@@ -275,6 +428,9 @@ return plugin.defineWindow(function(ctx)
                     color = "text-weak",
                     wrap = true,
                 }))
+            end
+            if task.attachments and #task.attachments > 0 then
+                table.insert(cardChildren, ui.text("📎 " .. tostring(#task.attachments), { size = 10, color = "text-weak" }))
             end
             if task.labels and #task.labels > 0 then
                 table.insert(cardChildren, ui.text(table.concat(task.labels, ", "), {
@@ -318,7 +474,7 @@ return plugin.defineWindow(function(ctx)
             table.insert(actions, ui.button({
                 text = "View",
                 size = "small",
-                onPress = view:Handler(function() viewTask(task) end),
+                onPress = view:Handler(function() viewTask(task, directory) end),
             }))
             table.insert(cardChildren, ui.row({ gap = 4, wrap = true, w = "full" }, actions))
 
@@ -334,7 +490,7 @@ return plugin.defineWindow(function(ctx)
             if ui.dragItem and task.status ~= "in_progress" then
                 card = ui.dragItem({
                     group = DRAG_GROUP,
-                    data = tostring(task.id),
+                    data = directory .. "\n" .. tostring(task.id),
                     label = tostring(task.title),
                 }, { card })
             end
@@ -363,7 +519,12 @@ return plugin.defineWindow(function(ctx)
                 group = DRAG_GROUP,
                 onDrop = view:Handler(function(event)
                     if event.data then
-                        moveTask(directory, event.data, column.id)
+                        local directory, id = string.match(tostring(event.data), "^(.-)\n(.+)$")
+                        if directory and id then
+                            moveTask(directory, id, column.id)
+                        else
+                            moveTask(targetDirectory(), tostring(event.data), column.id)
+                        end
                     end
                 end),
             }, { node })
@@ -371,49 +532,87 @@ return plugin.defineWindow(function(ctx)
         return node
     end
 
-    local function boardView(view: any, directory: string, board: any): any
+    local function scopeOptions(): { any }
+        local options: { any } = { { value = ALL_PROJECTS, label = "All projects" } }
+        for _, project in projects do
+            if project.exists then
+                local badge = if (project.needsReview or 0) > 0 then " · " .. tostring(project.needsReview) .. " need you" else ""
+                table.insert(options, { value = project.directory, label = tostring(project.name) .. badge })
+            end
+        end
+        return options
+    end
+
+    local function boardView(view: any, boardsList: { any }): any
+        local counts = aggregateCounts(boardsList)
+        local active = currentScope()
+        local scopedBoard = if active ~= "" then boards[active] else nil
+        local paused = scopedBoard and scopedBoard.paused or false
+        local target = targetDirectory()
+
         local header = ui.row({ w = "full", justify = "between", gap = 8, align = "center" }, {
             ui.col({ gap = 2, shrink = true }, {
                 ui.row({ gap = 6, align = "center" }, {
                     ui.text("OpenKaban", { size = 13, weight = "semibold" }),
-                    if (board.counts and board.counts.needs_review or 0) > 0
-                        then ui.text(tostring(board.counts.needs_review) .. " need you", {
+                    if counts.needs_review > 0
+                        then ui.text(tostring(counts.needs_review) .. " need you", {
                             size = 11,
                             weight = "medium",
                             color = "status-warning",
                         })
                         else ui.text("", { size = 1 }),
                 }),
-                ui.text(short(directory, 64), { size = 10, color = "text-weak", truncate = true }),
+                ui.text(
+                    if active ~= "" then short(active, 64) else tostring(#boardsList) .. " projects · " .. tostring(#projects) .. " known",
+                    { size = 10, color = "text-weak", truncate = true }
+                ),
             }),
             ui.row({ gap = 4, wrap = true, justify = "end" }, {
-                ui.button({ text = "+ Task", size = "small", variant = "primary", onPress = view:Handler(function() addTask(directory) end) }),
-                ui.button({ text = "Plan", size = "small", onPress = view:Handler(function() triage(directory) end) }),
-                ui.button({ text = if board.paused then "Resume" else "Pause", size = "small", onPress = view:Handler(function() togglePause(directory) end) }),
-                ui.button({ text = "Refresh", size = "small", onPress = view:Handler(function() refresh(directory) end) }),
+                ui.select({
+                    key = "scope",
+                    label = "Project scope",
+                    w = 180,
+                    value = if active == "" then ALL_PROJECTS else active,
+                    options = scopeOptions(),
+                    onChange = view:Handler(function(event)
+                        local next = tostring(event.value or ALL_PROJECTS)
+                        scope = if next == ALL_PROJECTS then ALL_PROJECTS else next
+                        scopeStore:Set(scope)
+                        changed:Fire()
+                    end),
+                }),
+                ui.button({ text = "+ Task", size = "small", variant = "primary", onPress = view:Handler(function() addTask(target) end) }),
+                if active ~= "" then ui.button({ text = "Plan", size = "small", onPress = view:Handler(function() triage(active) end) }) else ui.text("", { size = 1 }),
+                if active ~= "" and scopedBoard then ui.button({ text = if paused then "Resume" else "Pause", size = "small", onPress = view:Handler(function() togglePause(active) end) }) else ui.text("", { size = 1 }),
+                ui.button({ text = "Refresh", size = "small", onPress = view:Handler(function() refreshProjects() end) }),
             }),
         })
 
         local stats = ui.row({ w = "full", gap = 10, wrap = true }, {
-            ui.text(tostring(board.counts.ready or 0) .. " ready", { size = 10, color = "text-weak" }),
-            ui.text(tostring(board.counts.in_progress or 0) .. " running", { size = 10, color = "text-weak" }),
-            ui.text(tostring(board.counts.done or 0) .. " done", { size = 10, color = "text-weak" }),
-            if board.paused then ui.text("PAUSED", { size = 10, weight = "semibold", color = "status-danger" }) else ui.text("", { size = 1 }),
+            ui.text(tostring(#boardsList) .. " boards", { size = 10, color = "text-weak" }),
+            ui.text(tostring(counts.ready) .. " ready", { size = 10, color = "text-weak" }),
+            ui.text(tostring(counts.in_progress) .. " running", { size = 10, color = "text-weak" }),
+            ui.text(tostring(counts.done) .. " done", { size = 10, color = "text-weak" }),
+            if paused then ui.text("PAUSED", { size = 10, weight = "semibold", color = "status-danger" }) else ui.text("", { size = 1 }),
         })
 
         local columns: { any } = {}
         for _, column in COLUMNS do
             local items: { any } = {}
-            for _, task in board.tasks do
-                if task.status == column.id then table.insert(items, task) end
+            for _, board in boardsList do
+                for _, task in board.tasks do
+                    if task.status == column.id then
+                        table.insert(items, { task = task, directory = board.directory, project = board.name })
+                    end
+                end
             end
             table.sort(items, function(a, b)
-                local ap = a.priority or 2
-                local bp = b.priority or 2
+                local ap = a.task.priority or 2
+                local bp = b.task.priority or 2
                 if ap ~= bp then return ap < bp end
-                return tostring(a.created) < tostring(b.created)
+                return tostring(a.task.created) < tostring(b.task.created)
             end)
-            table.insert(columns, columnNode(view, directory, column, items))
+            table.insert(columns, columnNode(view, column, items))
         end
 
         return ui.col({ w = "full", h = "full", gap = 7, pad = 8, fill = "bg-base" }, {
@@ -438,42 +637,65 @@ return plugin.defineWindow(function(ctx)
             if directory == nil or directory == "" then directory = routedDirectory() end
             currentDir = directory
             ensure(directory)
+            if not projectsLoaded and not refreshingProjects then refreshProjects() end
 
-            local board = boards[directory]
-            local errorText = errors[directory]
-            local version = tostring(changed:Version()) .. ":" .. tostring(board and board.revision or "") .. ":" .. tostring(directory) .. ":" .. tostring(props.width)
+            local active = currentScope()
+            local boardsList = scopeBoards()
+            local errorKey = if active ~= "" then active else directory
+            local errorText = errors[errorKey]
+            local versionParts = { tostring(changed:Version()), tostring(active), tostring(props.width), tostring(#projects) }
+            for _, board in boardsList do
+                table.insert(versionParts, tostring(board.revision))
+            end
+            local version = table.concat(versionParts, ":")
+
             return view:Memo("openkaban-board", version, function()
-                if board == nil then
-                    if errorText then
+                if #boardsList == 0 then
+                    local selectedExists = false
+                    local anyEnabled = false
+                    local anyError = false
+                    for _, project in projects do
+                        if project.exists then
+                            anyEnabled = true
+                            if project.directory == active then selectedExists = true end
+                            if errors[project.directory] then anyError = true end
+                        end
+                    end
+                    if errorText or anyError then
                         return ui.col({ w = "full", h = "full", gap = 8, pad = 18, align = "center", justify = "center" }, {
                             ui.text("OpenKaban", { size = 13, weight = "semibold" }),
-                            ui.text(errorText, { size = 12, color = "status-danger", textAlign = "center" }),
-                            ui.button({ text = "Retry", size = "small", onPress = view:Handler(function() refresh(directory) end) }),
+                            ui.text(errorText or "Could not load the project boards.", { size = 12, color = "status-danger", textAlign = "center" }),
+                            ui.button({ text = "Retry", size = "small", onPress = view:Handler(function() refreshProjects() end) }),
                         })
                     end
-                    return ui.col({ w = "full", h = "full", align = "center", justify = "center", gap = 8 }, {
-                        ui.loader({ size = 18 }),
-                        ui.text("Loading OpenKaban…", { size = 11, color = "text-weak" }),
-                    })
-                end
-
-                if not board.exists then
+                    if not projectsLoaded or selectedExists or (active == "" and anyEnabled) then
+                        return ui.col({ w = "full", h = "full", align = "center", justify = "center", gap = 8 }, {
+                            ui.loader({ size = 18 }),
+                            ui.text("Loading OpenKaban…", { size = 11, color = "text-weak" }),
+                        })
+                    end
+                    local enableButtons: { any } = {}
+                    for _, project in projects do
+                        if not project.exists then
+                            table.insert(enableButtons, ui.button({
+                                text = "Enable " .. tostring(project.name),
+                                size = "small",
+                                onPress = view:Handler(function() enable(project.directory) end),
+                            }))
+                        end
+                    end
                     return ui.col({ w = "full", h = "full", align = "center", justify = "center", gap = 10, pad = 18 }, {
                         ui.text("OpenKaban", { size = 14, weight = "semibold" }),
-                        ui.text("Enable OpenKaban for this project to create .openkaban/ and start the agent workflow.", {
+                        ui.text("No project boards yet. Enable OpenKaban in a project folder to create .openkaban/ and start the agent workflow.", {
                             size = 12,
                             color = "text-weak",
                             textAlign = "center",
                         }),
-                        ui.button({
-                            text = "Enable OpenKaban",
-                            variant = "primary",
-                            onPress = view:Handler(function() enable(directory) end),
-                        }),
+                        ui.row({ gap = 5, wrap = true, justify = "center" }, enableButtons),
                     })
                 end
 
-                return boardView(view, directory, board)
+                return boardView(view, boardsList)
             end)
         end,
     })
@@ -486,7 +708,7 @@ return plugin.defineWindow(function(ctx)
             local directory = props.directory
             if directory == nil or directory == "" then directory = routedDirectory() end
             if directory ~= "" then ensure(directory) end
-            local count = needsFor(directory)
+            local count = if projectsLoaded then needsAll() else (boards[directory] and boards[directory].counts.needs_review or 0)
             local children: { any } = {
                 ui.icon("task", { size = 14, color = "icon-weak" }),
                 ui.text("OpenKaban", { size = 12, weight = "medium", color = "text-chrome" }),
@@ -520,8 +742,7 @@ return plugin.defineWindow(function(ctx)
     ctx:AddTitlebarItem({
         id = "review",
         show = function()
-            local directory = routedDirectory()
-            local count = needsFor(directory)
+            local count = if projectsLoaded then needsAll() else 0
             if count > 0 then
                 return { label = tostring(count) .. " need you", title = "OpenKaban Needs Review", icon = "task" }
             end
@@ -555,8 +776,7 @@ return plugin.defineWindow(function(ctx)
         bind = "mod+shift+alt+n",
         requiresSession = true,
         run = function()
-            local directory = routedDirectory()
-            if directory ~= "" then addTask(directory) end
+            addTask(targetDirectory())
         end,
     })
 
@@ -569,10 +789,15 @@ return plugin.defineWindow(function(ctx)
         bind = "mod+shift+alt+t",
         requiresSession = true,
         run = function()
-            local directory = routedDirectory()
-            if directory ~= "" then triage(directory) end
+            triage(targetDirectory())
         end,
     })
+
+    scopeStore.Changed:Connect(function(value)
+        local next = tostring(value or ALL_PROJECTS)
+        scope = if next == "" or next == ALL_PROJECTS then ALL_PROJECTS else next
+        changed:Fire()
+    end)
 
     Sessions.RoutedChanged:Connect(function(session)
         if session and session.directory then
@@ -580,32 +805,31 @@ return plugin.defineWindow(function(ctx)
             refresh(session.directory)
         end
         changed:Fire()
+        refreshProjects()
     end)
 
     Sessions.Changed:Connect(function()
         changed:Fire()
+        refreshProjects()
     end)
 
     Server.Connected:Connect(function()
-        local directory = routedDirectory()
-        if directory ~= "" then refresh(directory) end
+        refreshProjects()
     end)
 
     Server:OnEvent("rpc.openkaban.board.changed"):Connect(function(event)
         local data: any = event.data
-        local directory = if data and data.directory then tostring(data.directory) else routedDirectory()
+        local directory = if data and data.directory then tostring(data.directory) else ""
         if directory ~= "" then refresh(directory) end
+        refreshProjects()
     end)
 
     task.spawn(function()
-        local directory = routedDirectory()
-        if directory ~= "" then refresh(directory) end
+        refreshProjects()
         while alive do
-            task.wait(8)
+            task.wait(10)
             if not alive then break end
-            local dir = currentDir
-            if dir == "" then dir = routedDirectory() end
-            if dir ~= "" then refresh(dir) end
+            refreshProjects()
         end
     end)
 end)

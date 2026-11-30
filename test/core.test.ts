@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, writeFile, mkdir, readdir } from "node:fs/promises"
+import { mkdtemp, readFile, writeFile, mkdir, readdir, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, beforeEach, afterEach } from "vitest"
@@ -8,6 +8,7 @@ import { canTransition } from "../src/core/state"
 import { globsMayOverlap } from "../src/core/glob"
 import { parseConfig, serializeConfig } from "../src/core/config"
 import { DEFAULT_CONFIG } from "../src/core/config"
+import { OpenKabanRpc } from "../src/rpc"
 
 let directory = ""
 
@@ -80,6 +81,43 @@ describe("task store", () => {
     expect(updated.revision).toBe(3)
   })
 
+  it("copies attachments into the board and detaches them", async () => {
+    const board = store()
+    const source = join(directory, "screenshot.png")
+    await writeFile(source, Buffer.from("fake-image"), "utf8")
+    const task = await board.create(
+      {
+        title: "Attach evidence",
+        attachments: [{ path: source, name: "screenshot.png" }],
+      },
+      "user",
+      "user",
+    )
+    expect(task.attachments).toHaveLength(1)
+    expect(task.attachments[0].name).toBe("screenshot.png")
+    expect(task.attachments[0].path).toMatch(/^\.openkaban\/attachments\/OK-0001\/screenshot\.png$/)
+    const copied = join(directory, task.attachments[0].path)
+    expect((await stat(copied)).isFile()).toBe(true)
+    expect(await readFile(copied, "utf8")).toBe("fake-image")
+    const raw = await readFile(task.file!, "utf8")
+    expect(raw).toContain("attachments:")
+    expect(raw).toContain("screenshot.png")
+    expect((await board.getTask(task.id))?.attachments).toHaveLength(1)
+
+    const detached = await board.detach(task.id, task.attachments[0].path)
+    expect(detached.attachments).toHaveLength(0)
+    await expect(stat(copied)).rejects.toThrow()
+  })
+
+  it("lets the user finish tasks directly from Inbox or Ready", async () => {
+    const board = store()
+    const inbox = await board.create({ title: "Quick win" }, "user", "user")
+    expect((await board.move(inbox.id, "done", "user", "user")).status).toBe("done")
+    const ready = await board.create({ title: "Ship it" }, "user", "user")
+    await board.move(ready.id, "ready", "user", "user")
+    expect((await board.move(ready.id, "done", "user", "user")).status).toBe("done")
+  })
+
   it("rejects dependency cycles", async () => {
     const board = store()
     const a = await board.create({ title: "A" }, "user", "user")
@@ -102,6 +140,16 @@ describe("task store", () => {
     const invalid = await readdir(join(directory, ".openkaban", "_invalid"))
     expect(invalid.length).toBe(1)
     expect(await readdir(join(directory, ".openkaban", "tasks"))).toHaveLength(0)
+  })
+})
+
+describe("rpc contract", () => {
+  it("defines the project-wide board methods", () => {
+    expect(OpenKabanRpc.id).toBe("openkaban.board")
+    const methods = OpenKabanRpc.methods as Record<string, unknown>
+    expect(methods.boards).toBeTruthy()
+    expect(methods.attach).toBeTruthy()
+    expect(methods.detach).toBeTruthy()
   })
 })
 

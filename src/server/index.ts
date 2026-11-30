@@ -26,6 +26,7 @@ export default Plugin.define({
         const { directory } = input as { directory: string }
         return clean(await engine.board(directory))
       },
+      boards: async (input) => clean(await engine.boardsFromRpc(input as never)),
       task: async (input) => {
         const { directory, id } = input as { directory: string; id: string }
         const board = await engine.board(directory)
@@ -35,6 +36,8 @@ export default Plugin.define({
       },
       create: async (input) => clean(await engine.createFromRpc(input as never)),
       update: async (input) => clean(await engine.updateFromRpc(input as never)),
+      attach: async (input) => clean(await engine.attachFromRpc(input as never)),
+      detach: async (input) => clean(await engine.detachFromRpc(input as never)),
       move: async (input) => clean(await engine.moveFromRpc(input as never)),
       answer: async (input) => clean(await engine.answerFromRpc(input as never)),
       comment: async (input) => clean(await engine.commentFromRpc(input as never)),

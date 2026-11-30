@@ -1,13 +1,15 @@
 import { createHash, randomBytes } from "node:crypto"
-import { readFile, readdir, writeFile, open, appendFile, mkdir, rename } from "node:fs/promises"
-import { basename, dirname, join, relative, resolve } from "node:path"
+import { copyFile, readFile, readdir, stat, writeFile, open, appendFile, mkdir, rename } from "node:fs/promises"
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path"
 import { appendBody, goalOf, resultOf, serializeTask, splitFrontmatter, withResult } from "./frontmatter"
 import { boardPaths, isEnabled, scaffold } from "./scaffold"
 import { assertTransition, findCycle } from "./state"
 import { DEFAULT_CONFIG, parseConfig, serializeConfig } from "./config"
-import { renameWithRetry, sleep, unlinkQuiet } from "./fsutil"
+import { exists, renameWithRetry, sleep, unlinkQuiet } from "./fsutil"
 import type {
   Actor,
+  Attachment,
+  AttachmentSource,
   BoardConfig,
   BoardError,
   BoardSnapshot,
@@ -36,6 +38,61 @@ const asStringArray = (raw: unknown): string[] =>
   Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : []
 
 const STATUS_VALUES: Status[] = ["inbox", "ready", "in_progress", "needs_review", "blocked", "done", "cancelled"]
+
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
+const MAX_ATTACHMENTS = 20
+const MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".pdf": "application/pdf",
+  ".md": "text/markdown",
+  ".txt": "text/plain",
+  ".json": "application/json",
+  ".yaml": "application/yaml",
+  ".yml": "application/yaml",
+  ".csv": "text/csv",
+  ".zip": "application/zip",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+}
+
+const attachmentName = (raw: string): string => {
+  const cleaned = basename(raw)
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+    .replace(/^[.\s]+/, "")
+    .replace(/[.\s]+$/, "")
+    .trim()
+    .slice(0, 120)
+  if (!cleaned) return "file"
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(cleaned)) return "_" + cleaned
+  return cleaned
+}
+
+const mimeOf = (name: string) => MIME[extname(name).toLowerCase()] ?? "application/octet-stream"
+const asRelative = (path: string) => path.split(sep).join("/")
+
+function normalizeAttachments(raw: unknown): Attachment[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((value): value is Record<string, unknown> => !!value && typeof value === "object")
+    .filter((value) => typeof value.path === "string" && value.path.trim())
+    .slice(0, MAX_ATTACHMENTS)
+    .map((value) => {
+      const filePath = asRelative(String(value.path).trim())
+      const name = String(value.name ?? basename(filePath)).trim() || basename(filePath)
+      return {
+        name,
+        path: filePath,
+        size: value.size === undefined || value.size === null ? undefined : Number.isFinite(Number(value.size)) ? Number(value.size) : undefined,
+        mime: value.mime ? String(value.mime) : mimeOf(name),
+      }
+    })
+}
 
 function normalizeTask(data: Record<string, unknown>, body: string, file: string): Task {
   const id = normalizeId(data.id)
@@ -96,6 +153,7 @@ function normalizeTask(data: Record<string, unknown>, body: string, file: string
     depends_on: asStringArray(data.depends_on).map(normalizeId),
     touches: asStringArray(data.touches),
     labels: asStringArray(data.labels),
+    attachments: normalizeAttachments(data.attachments),
     risk: data.risk === "high" ? "high" : "normal",
     revision: Number(data.revision ?? 1) || 1,
     lease,
@@ -275,14 +333,20 @@ export class BoardStore {
           depends_on: input.depends_on ?? [],
           touches: input.touches ?? [],
           labels: input.labels ?? [],
+          attachments: [],
           risk: input.risk ?? "normal",
           revision: 1,
           created: timestamp,
           updated: timestamp,
           body: body.endsWith("\n") ? body : body + "\n",
         }
+        const knownIds = new Set(tasks.map((value) => value.id))
+        for (const dependency of task.depends_on) {
+          if (!knownIds.has(dependency)) throw new Error("Dependency " + dependency + " does not exist")
+        }
         const cycle = findCycle(tasks, task.id, task.depends_on)
         if (cycle) throw new Error("Dependency cycle: " + cycle.join(" -> "))
+        await this.addAttachments(task, input.attachments ?? [])
         const file = join(this.paths.tasks, task.id + "-" + slug(task.title) + ".md")
         const serialized = serializeTask(task)
         await this.atomicWrite(file, serialized)
@@ -315,6 +379,10 @@ export class BoardStore {
         const before = task.status
         await mutate(task, all.tasks)
         if (task.status !== before) assertTransition(before, task.status, actor)
+        const knownIds = new Set(all.tasks.map((value) => value.id))
+        for (const dependency of task.depends_on) {
+          if (!knownIds.has(dependency)) throw new Error("Dependency " + dependency + " does not exist")
+        }
         const cycle = findCycle(all.tasks, task.id, task.depends_on)
         if (cycle) throw new Error("Dependency cycle: " + cycle.join(" -> "))
         task.revision += 1
@@ -392,6 +460,92 @@ export class BoardStore {
     return this.update(id, undefined, "user", actorName, (task) => {
       task.body = appendBody(task.body, "Note " + now(), text)
     })
+  }
+
+  async attach(
+    id: string,
+    source: AttachmentSource,
+    actor: Actor = "user",
+    actorName = "user",
+    expectedRevision?: number,
+  ): Promise<Task> {
+    return this.update(id, expectedRevision, actor, actorName, async (task) => {
+      await this.addAttachments(task, [source])
+    })
+  }
+
+  async detach(
+    id: string,
+    path: string,
+    actor: Actor = "user",
+    actorName = "user",
+    expectedRevision?: number,
+  ): Promise<Task> {
+    const target = asRelative(path)
+    const updated = await this.update(id, expectedRevision, actor, actorName, (task) => {
+      const attachment = task.attachments.find((file) => file.path === target)
+      if (!attachment) throw new Error("Attachment " + path + " is not on task " + task.id)
+      task.attachments = task.attachments.filter((file) => file.path !== target)
+    })
+    const root = resolve(this.paths.attachments)
+    const file = resolve(this.directory, target)
+    if (file.toLowerCase().startsWith((root + sep).toLowerCase())) await unlinkQuiet(file)
+    return updated
+  }
+
+  private async addAttachments(task: Task, sources: AttachmentSource[]): Promise<void> {
+    if (!sources.length) return
+    if (task.attachments.length + sources.length > MAX_ATTACHMENTS) {
+      throw new Error("A task can hold at most " + MAX_ATTACHMENTS + " attachments")
+    }
+    const created: string[] = []
+    const before = task.attachments.length
+    try {
+      for (const source of sources) {
+        const copied = await this.copyAttachment(task, source)
+        if (copied) created.push(copied)
+      }
+    } catch (error) {
+      task.attachments = task.attachments.slice(0, before)
+      await Promise.all(created.map((file) => unlinkQuiet(file)))
+      throw error
+    }
+  }
+
+  private async copyAttachment(task: Task, source: AttachmentSource): Promise<string | undefined> {
+    const from = resolve(String(source.path ?? ""))
+    if (!source.path?.trim()) throw new Error("Attachment path is empty")
+    const info = await stat(from).catch(() => undefined)
+    if (!info?.isFile()) throw new Error("Attachment is not a file: " + from)
+    if (info.size > MAX_ATTACHMENT_BYTES) {
+      throw new Error("Attachment is too large (max " + Math.round(MAX_ATTACHMENT_BYTES / 1024 / 1024) + " MB)")
+    }
+    const directory = join(this.paths.attachments, task.id)
+    await mkdir(directory, { recursive: true })
+    const name = await this.uniqueName(directory, attachmentName(source.name || basename(from)))
+    const target = join(directory, name)
+    let copied: string | undefined
+    if (resolve(target).toLowerCase() !== from.toLowerCase()) {
+      await copyFile(from, target)
+      copied = target
+    }
+    task.attachments.push({
+      name,
+      path: asRelative(relative(this.directory, target)),
+      size: info.size,
+      mime: mimeOf(name),
+    })
+    return copied
+  }
+
+  private async uniqueName(directory: string, name: string): Promise<string> {
+    const ext = extname(name)
+    const stem = name.slice(0, name.length - ext.length) || "file"
+    for (let index = 1; index < 1000; index += 1) {
+      const candidate = index === 1 ? name : stem + "-" + index + ext
+      if (!(await exists(join(directory, candidate)))) return candidate
+    }
+    throw new Error("Could not allocate an attachment name")
   }
 
   async appendActivity(actor: string, action: string, id: string | undefined, detail: string): Promise<void> {

@@ -1,13 +1,16 @@
 # OpenKaban
 
-Agent-managed Kanban boards for **OpenCode Desktop** and **OpenCode Rune**. Each project gets a plain-Markdown `.openkaban/` board. A planner turns intent into prioritized tasks, a dispatcher hands ready tasks to sub-agents, and anything an agent cannot decide lands in **Needs Review** instead of stalling the board.
+Agent-managed Kanban boards for **OpenCode Desktop** and **OpenCode Rune**. Each project gets a plain-Markdown `.openkaban/` board, and the desktop board shows every project in one place — the way T3 Code's task board groups work across projects instead of tying it to one session. A planner turns intent into prioritized tasks, a dispatcher hands ready tasks to sub-agents, and anything an agent cannot decide lands in **Needs Review** instead of stalling the board.
 
-> Status: v0.1, working prototype. The GUI plugin API is experimental; this plugin pins its behavior to the installed OpenCode version's SDK.
+> Status: v0.2. The desktop board is project-wide, task creation supports rich fields and file attachments, and tasks can be edited in place. The GUI plugin API is experimental; this plugin pins its behavior to the installed OpenCode version's SDK.
 
 ## What it does
 
-- Project-scoped board stored as Markdown in `<project>/.openkaban/`.
+- Project-scoped boards stored as Markdown in `<project>/.openkaban/`, aggregated by a desktop board with **All projects** and a project rail.
 - `inbox -> ready -> in_progress -> done` with `needs_review`, `blocked`, and `cancelled` lanes.
+- Rich task composer: description, priority, type, risk, assignee, labels, `touches`, dependencies, and file attachments.
+- Attachments are copied into `.openkaban/attachments/<task-id>/` and handed to workers with absolute paths.
+- Inline task editing, search, Needs-you / Running filters, drag-and-drop, and a project-level pause switch.
 - Planner agent decomposes Inbox goals into tasks with priority, dependencies, `touches` globs, labels, risk, and assignee.
 - Dispatcher creates child sessions, gives each worker a task brief and a strict terminal-tool contract, and never runs two tasks whose `touches` globs may overlap.
 - Needs Review cards ask the user a question, offer options, mark a recommended default, and can auto-apply a normal-risk default after a timeout.
@@ -53,6 +56,8 @@ node scripts/install.mjs --global --no-rune   # skip the Rune board
 
 Restart or reload OpenCode Desktop after installing.
 
+Existing v0.1 task files load unchanged; tasks without an `attachments` field simply have no attachments.
+
 ### OpenCode Rune
 
 Rune does **not** load the official `./gui-experimental` bundle. It uses its own Luau plugin system, so OpenKaban ships two frontends:
@@ -72,16 +77,26 @@ After a full restart, Rune shows **Enable plugin "OpenKaban"?** — click **Enab
 
 1. Open a project and a session.
 2. Open the **OpenKaban** tab from the session side-panel **+** menu, the titlebar pill, or the command palette (**OpenKaban: open board**). On Rune, enable the Luau plugin first when prompted.
-3. If the board is not enabled yet, click **Enable OpenKaban for this project**. This creates `.openkaban/` with `config.yml`, `tasks/`, `activity/`, and a generated `.gitignore`.
-4. Type a task or a goal into the quick-add field. It lands in **Inbox**.
+3. The header opens on **All projects**. Enable a project from its rail or with **Enable OpenKaban for this project**. This creates `.openkaban/` with `config.yml`, `tasks/`, `attachments/`, `activity/`, and a generated `.gitignore`.
+4. Click **New task**. Add a title, description, priority, type, risk, assignee, labels, `touches`, dependencies, and any files. It lands in **Inbox**.
 5. Click **Triage inbox** (or let auto-triage run in Balanced/Autonomous). The planner creates and prioritizes tasks.
 6. The dispatcher runs ready tasks in child sessions. Workers finish by calling exactly one of `openkaban_complete`, `openkaban_ask`, or `openkaban_block`.
 7. Answer anything in **Needs Review**. Answers resume the task; sign-offs finish it.
 8. Use the titlebar pill badge to see how many items need you, and **Pause** as the kill switch.
 
-### Project switching
+### Project-wide board
 
-The selector in the board header lists projects known to the desktop app. The board is project-scoped even though the panel lives inside a session. Only projects with an enabled `.openkaban/` show a board; the **Enable** button scaffolds the selected project.
+The board is no longer tied to the session it is opened from. It remembers its last scope, starts on **All projects**, and can be narrowed with the selector or the project rail. Cards in All-projects mode carry a project badge, and drag targets include the project, so identical task ids in two projects never collide.
+
+**Add project** opens a folder picker and enables OpenKaban for a directory that is not in the OpenCode project list yet. Manually added projects are remembered. Only projects with a `.openkaban/config.yml` show a board.
+
+Agent tools follow the calling session's project, not the panel's current scope, so a worker spawned in project A still reads and writes project A's board. Each enabled project keeps its own autonomy, pause switch, concurrency, budget and agent settings; the aggregate board never overrides them.
+
+### Composer and files
+
+The New task dialog supports markdown details, priority P0–P3, task/goal type, normal/high risk, assignee, labels, `touches` globs, dependency ids, and attachments. Use **Add files** to open the desktop picker or drop files onto the dialog. The server copies files into the task's attachment folder, deduplicates names, and records size and MIME type in frontmatter. The task detail dialog can add or remove attachments later.
+
+Attachments are project files, so they are visible to workers and are committed with the board unless you ignore `.openkaban/attachments/` yourself. There is a per-file limit of 50 MB and a per-task limit of 20 attachments.
 
 ### Settings
 
@@ -113,6 +128,8 @@ Tool paths are confined to the current project. A worker session can only act on
   config.yml            board settings; commit it
   tasks/
     OK-0042-add-rate-limiting.md
+  attachments/
+    OK-0042/            files copied from the New task dialog
   activity/
     2026-11.jsonl       append-only event log
   ids/                   ID reservation markers; gitignored
@@ -138,6 +155,11 @@ parent: null
 depends_on: [OK-0041]
 touches: ["src/api/upload/**"]
 labels: [api, security]
+attachments:
+  - name: upload-burst.png
+    path: .openkaban/attachments/OK-0042/upload-burst.png
+    size: 40213
+    mime: image/png
 risk: normal
 revision: 7
 lease: null
@@ -175,22 +197,23 @@ The package ships three parts from one directory:
 
 ### Architecture
 
-- `src/core/`: schema, frontmatter parser/serializer, store, state machine, locks, ID allocation, glob overlap. No OpenCode imports; unit-tested with Vitest.
-- `src/server/`: engine (board manager, RPC, tools, dispatcher, planner, leases, guardrails) and plugin entry.
-- `src/gui/`: host adapter surface. All SDK calls are in `definition.ts`, `setup.tsx`, and `board.tsx`; board data only flows through RPC.
+- `src/core/`: schema, frontmatter parser/serializer, store, attachment copy/cleanup, state machine, locks, ID allocation, glob overlap. No OpenCode imports; unit-tested with Vitest.
+- `src/server/`: engine (project-scoped board manager, cross-project RPC, tools, dispatcher, planner, leases, guardrails) and plugin entry. Agent tools resolve the caller session's project; the GUI can read any project through trusted RPC.
+- `src/gui/`: host adapter surface. All SDK calls are in `definition.ts`, `setup.tsx`, and `board.tsx`; board data only flows through RPC. The board uses a global selected-scope store and a global compose request store.
 - `scripts/install.mjs`: config installer.
 
 The store is the only writer. Every mutation goes through a per-project in-process queue plus a `.openkaban/locks/board.lock` file for a second OpenCode process. Writes use temp-file + fsync + rename with Windows `EPERM`/`EBUSY` retries.
 
-## Known limitations (v0.1)
+## Known limitations (v0.2)
 
 - The engine runs only while OpenCode Desktop's background server is alive. Leases expire and work is recovered on the next start.
 - The official desktop GUI API is experimental. The plugin pins `@opencode/plugin` `2.4.x`; a future app release may need adapter changes.
 - The Rune board needs Rune contract **1.15+** for `Server:RpcAsync`. Older Rune builds show the server tools but no Rune board.
-- The Rune board currently follows the routed session’s project. The official GUI has the project dropdown.
+- The Rune board now has an All-projects scope, project select, aggregate cards and a shared Needs-you count. Its task dialog still creates title-only tasks and cannot attach files yet; the rich composer and attachments live in the official desktop GUI.
 - There is no Automations navigation slot; the board is a side-panel tab + titlebar pill + command. The host adapter keeps this movable.
-- Project switching reuses the desktop app's project list; a project that is not known to the app cannot be added from the panel.
+- The desktop board can add any folder through **Add project**, even if OpenCode does not list it. The settings page still edits the current routed project unless a project is selected on the board.
 - Budget accounting is approximate: it sums child-session `cost` into `.cache/spend.json` and blocks new dispatches when the daily cap is reached. It does not interrupt an in-flight session.
+- Attachments are copied, not linked. Editing the original file after attaching does not update the task copy.
 - The attempt counter is in memory; after a full process restart, an expired lease is surfaced for review rather than silently retried forever.
 - `touches` overlap detection is conservative: two globs with intersecting static prefixes serialize even when the actual file sets may not overlap.
 - Dispatch uses the configured `planner_agent`/`worker_agent` ids; make sure those agents exist in your OpenCode config.

@@ -3,12 +3,14 @@ import type { Actor, Status, Task } from "./types"
 const ALLOWED: Record<Status, Partial<Record<Status, Actor[]>>> = {
   inbox: {
     ready: ["planner", "user"],
+    done: ["user"],
     cancelled: ["planner", "user"],
   },
   ready: {
     in_progress: ["dispatcher"],
     needs_review: ["planner", "user"],
     blocked: ["planner", "user"],
+    done: ["user"],
     cancelled: ["planner", "user"],
   },
   in_progress: {
@@ -27,6 +29,7 @@ const ALLOWED: Record<Status, Partial<Record<Status, Actor[]>>> = {
   },
   blocked: {
     ready: ["user", "planner", "system"],
+    done: ["user"],
     cancelled: ["user", "planner"],
   },
   done: {
@@ -36,6 +39,7 @@ const ALLOWED: Record<Status, Partial<Record<Status, Actor[]>>> = {
   cancelled: {
     ready: ["user"],
     inbox: ["user"],
+    done: ["user"],
   },
 }
 

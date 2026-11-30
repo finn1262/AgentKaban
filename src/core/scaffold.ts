@@ -9,6 +9,7 @@ export const boardPaths = (directory: string) => {
     root,
     config: join(root, "config.yml"),
     tasks: join(root, "tasks"),
+    attachments: join(root, "attachments"),
     activity: join(root, "activity"),
     ids: join(root, "ids"),
     locks: join(root, "locks"),
@@ -35,6 +36,7 @@ export async function scaffold(directory: string): Promise<void> {
   const paths = boardPaths(directory)
   await Promise.all([
     mkdir(paths.tasks, { recursive: true }),
+    mkdir(paths.attachments, { recursive: true }),
     mkdir(paths.activity, { recursive: true }),
     mkdir(paths.ids, { recursive: true }),
     mkdir(paths.locks, { recursive: true }),

@@ -21,9 +21,39 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   let lastNeeds: number | undefined
 
+  const projectDirectories = async () => {
+    const directories = new Set<string>()
+    const server = ctx.servers.get("sidecar")
+    try {
+      await server?.data.project.sync()
+    } catch {
+      /* best effort */
+    }
+    for (const project of server?.data.project.list() ?? []) directories.add(project.canonical)
+    for (const session of ctx.sessions.list()) {
+      const dir = session.location?.directory
+      if (dir) directories.add(dir)
+    }
+    const current = ctx.sessions.current()?.directory
+    if (current) directories.add(current)
+    if (ctx.stores.selected.value.directory) directories.add(ctx.stores.selected.value.directory)
+    for (const dir of ctx.stores.customProjects.value.directories) directories.add(dir)
+    return [...directories]
+  }
+
   const refreshSummary = async () => {
     try {
-      const next = await api.summary({})
+      const projects = await api.projects({ directories: await projectDirectories() })
+      let needsReview = 0
+      let running = 0
+      let boards = 0
+      for (const project of projects.projects) {
+        if (!project.exists) continue
+        boards += 1
+        needsReview += project.needsReview
+        running += project.counts.in_progress ?? 0
+      }
+      const next = { needsReview, running, boards }
       const before = lastNeeds
       lastNeeds = next.needsReview
       setSummary(next)
@@ -35,7 +65,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         })
       }
     } catch {
-      /* server still starting */
+      try {
+        const next = await api.summary({})
+        setSummary(next)
+        lastNeeds = next.needsReview
+      } catch {
+        /* server still starting */
+      }
     }
   }
 
@@ -58,10 +94,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     ctx.layout.open(ctx.id + ":board", session, { background })
   }
 
-  const currentProject = () => {
-    const session = ctx.sessions.current()
-    return session?.directory || selectedDirectory(ctx)
-  }
+  const currentProject = () => selectedDirectory(ctx)
 
   const run = async (work: () => Promise<unknown>, success?: string) => {
     try {
@@ -147,10 +180,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         ctx.toast.show({ variant: "default", title: ctx.t("toast.noSession") })
         return
       }
-      const title = (typeof input === "string" && input.trim()) || (await ctx.dialogs.prompt({ title: ctx.t("command.add.prompt") }))
-      if (!title) return
-      const ok = await run(() => api.create({ directory, title }), ctx.t("toast.added"))
-      if (ok) openBoard(false)
+      const title = typeof input === "string" ? input.trim() : ""
+      ctx.stores.compose.update((draft) => {
+        draft.request += 1
+        draft.directory = directory
+        draft.title = title
+      })
+      openBoard(false)
     },
   }))
 
@@ -200,9 +236,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   ctx.add(TitlebarItem, (): TitlebarItem => {
     const count = summary().needsReview
+    const running = summary().running
+    const label =
+      count > 0
+        ? String(count) + " " + ctx.t("board.needs")
+        : running > 0
+          ? String(running) + " " + ctx.t("board.workers")
+          : ctx.t("panel.title")
     return {
       id: "review",
-      label: count > 0 ? String(count) + " " + ctx.t("board.needs") : ctx.t("panel.title"),
+      label,
       title: ctx.t("command.open"),
       icon: ctx.icons.kanban,
       run: () => openBoard(true),

@@ -13,23 +13,62 @@ const COLUMNS = [
   { status: "in_progress", labelKey: "status.in_progress" },
   { status: "blocked", labelKey: "status.blocked" },
   { status: "done", labelKey: "status.done" },
+  { status: "cancelled", labelKey: "status.cancelled" },
 ] as const
 
+type ScopedTask = { task: TaskView; directory: string; project: string }
+
+const DROP_TARGETS: Record<string, string[]> = {
+  inbox: ["cancelled"],
+  ready: ["inbox", "blocked", "done", "cancelled", "needs_review"],
+  blocked: ["ready", "needs_review"],
+  done: ["inbox", "ready", "blocked", "needs_review"],
+  cancelled: ["inbox", "ready", "blocked", "done", "needs_review"],
+}
 const priorityClass = (priority: number) => "ok-priority p" + priority
+const priorityLabel = (priority: number) => ["Urgent", "High", "Normal", "Low"][priority] ?? "Normal"
+const splitList = (value: string) =>
+  value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean)
+const compact = <T extends Record<string, unknown>>(value: T): T => {
+  const result: Record<string, unknown> = {}
+  for (const [key, item] of Object.entries(value)) if (item !== undefined) result[key] = item
+  return result as T
+}
+const projectPath = (directory: string, path: string) => {
+  const base = directory.replace(/[\\/]+$/, "")
+  return path ? base + "\\" + path.replace(/^[\\/]+/, "") : base
+}
+const hue = (name: string) => {
+  let value = 0
+  for (const char of name) value = (value * 31 + char.charCodeAt(0)) % 360
+  return value
+}
 
 export function Board(props: { session: MountedSession }) {
   const ctx = usePlugin<typeof definition>()
   const api = boardClient(ctx)
   const [board, setBoard] = createSignal<BoardView>()
+  const [boards, setBoards] = createSignal<BoardView[]>([])
   const [projects, setProjects] = createSignal<ProjectView[]>([])
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal("")
-  const [title, setTitle] = createSignal("")
+  const [query, setQuery] = createSignal("")
+  const [filter, setFilter] = createSignal<"all" | "needs" | "running">("all")
   let sequence = 0
 
-  const directory = () => ctx.stores.selected.value.directory || props.session.directory
+  const selected = () => ctx.stores.selected.value.directory
+  const all = () => !selected()
+  const directory = () => selected() || props.session.directory
+  const enabled = () => projects().filter((project) => project.exists)
+  const projectName = (dir: string) =>
+    projects().find((project) => project.directory.toLowerCase() === dir.toLowerCase())?.name ??
+    boards().find((value) => value.directory.toLowerCase() === dir.toLowerCase())?.name ??
+    dirName(dir)
 
-  const loadProjects = async () => {
+  const collectDirectories = async () => {
     const directories = new Set<string>()
     const server = ctx.servers.get("sidecar")
     try {
@@ -38,24 +77,46 @@ export function Board(props: { session: MountedSession }) {
       /* project sync is best effort */
     }
     for (const project of server?.data.project.list() ?? []) directories.add(project.canonical)
+    for (const session of ctx.sessions.list()) {
+      const dir = session.location?.directory
+      if (dir) directories.add(dir)
+    }
     directories.add(props.session.directory)
-    directories.add(directory())
+    if (selected()) directories.add(selected())
+    for (const dir of ctx.stores.customProjects.value.directories) directories.add(dir)
+    return [...directories].filter(Boolean)
+  }
+
+  const loadProjects = async () => {
+    const directories = await collectDirectories()
     try {
-      const result = await api.projects({ directories: [...directories] })
-      setProjects(result.projects.sort((a, b) => a.name.localeCompare(b.name)))
+      const result = await api.projects({ directories })
+      const list = result.projects.sort((a, b) => a.name.localeCompare(b.name))
+      setProjects(list)
+      return list
     } catch {
-      /* keep the selector usable with the current project */
+      return projects()
     }
   }
 
   const load = async () => {
-    const dir = directory()
-    if (!dir) return
+    const dir = selected()
     const current = ++sequence
     try {
-      const value = await api.board({ directory: dir })
+      const list = await loadProjects()
       if (current !== sequence) return
-      setBoard(value)
+      if (dir) {
+        const value = await api.board({ directory: dir })
+        if (current !== sequence) return
+        setBoard(value)
+        setBoards(value.exists ? [value] : [])
+      } else {
+        const directories = list.filter((project) => project.exists).map((project) => project.directory)
+        const value = await api.boards({ directories })
+        if (current !== sequence) return
+        setBoard(undefined)
+        setBoards(value.boards)
+      }
       setError("")
     } catch (cause) {
       if (current !== sequence) return
@@ -65,52 +126,66 @@ export function Board(props: { session: MountedSession }) {
     }
   }
 
-  onMount(() => {
-    void loadProjects()
-    const timer = setInterval(() => void load(), 8_000)
-    onCleanup(() => clearInterval(timer))
-  })
+  const openCreate = (directory = "", title = "") => {
+    ctx.dialogs.open((dialog) => (
+      <CreateTask
+        ctx={ctx}
+        projects={projects()}
+        defaultDirectory={
+          directory ||
+          selected() ||
+          projects().find((project) => project.directory === props.session.directory)?.directory ||
+          enabled()[0]?.directory ||
+          props.session.directory
+        }
+        initialTitle={title}
+        onClose={dialog.close}
+        onCreated={() => void load()}
+      />
+    ))
+  }
 
-  createEffect(() => {
-    const dir = directory()
-    setLoading(true)
-    void load()
-    let off: () => void = () => {}
+  const openTask = (scoped: ScopedTask) => {
+    ctx.dialogs.open((dialog) => (
+      <TaskDetail
+        ctx={ctx}
+        directory={scoped.directory}
+        project={scoped.project}
+        id={scoped.task.id}
+        onClose={dialog.close}
+        onChange={() => void load()}
+      />
+    ))
+  }
+
+  const move = async (scoped: ScopedTask, status: TaskView["status"]) => {
+    if (status === "in_progress") {
+      ctx.toast.show({ variant: "default", title: ctx.t("task.notReady") })
+      return
+    }
     try {
-      off = api.events.on("changed", (event) => {
-        if (event.data.directory.toLowerCase() === dir.toLowerCase()) void load()
+      await api.move({
+        directory: scoped.directory,
+        id: scoped.task.id,
+        status,
+        revision: scoped.task.revision,
       })
-    } catch {
-      /* polling covers an older host without RPC events */
-    }
-    onCleanup(off)
-  })
-
-  const fail = (cause: unknown) => {
-    ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
-    void load()
-  }
-
-  const addTask = async () => {
-    const value = title().trim()
-    if (!value) return
-    setTitle("")
-    try {
-      await api.create({ directory: directory(), title: value })
-      ctx.toast.show({ variant: "success", title: ctx.t("toast.added") })
-      await load()
-    } catch (cause) {
-      fail(cause)
-    }
-  }
-
-  const move = async (task: TaskView, status: string) => {
-    try {
-      await api.move({ directory: directory(), id: task.id, status: status as TaskView["status"] })
       ctx.toast.show({ variant: "success", title: ctx.t("task.moved") })
       await load()
     } catch (cause) {
-      fail(cause)
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+      await load()
+    }
+  }
+
+  const start = async (scoped: ScopedTask) => {
+    try {
+      await api.run({ directory: scoped.directory, id: scoped.task.id })
+      ctx.toast.show({ variant: "success", title: ctx.t("status.in_progress") })
+      await load()
+    } catch (cause) {
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+      await load()
     }
   }
 
@@ -121,229 +196,657 @@ export function Board(props: { session: MountedSession }) {
       await api.pause({ directory: value.directory, paused: !value.paused })
       await load()
     } catch (cause) {
-      fail(cause)
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
   }
 
   const triage = async () => {
+    const dir = selected()
+    if (!dir) return
     try {
-      const result = await api.triage({ directory: directory() })
+      const result = await api.triage({ directory: dir })
       ctx.toast.show({
         variant: result.started ? "success" : "default",
         title: result.started ? ctx.t("toast.triage") : ctx.t("toast.triageBusy"),
       })
       await load()
     } catch (cause) {
-      fail(cause)
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
   }
 
-  const enable = async () => {
+  const enable = async (dir = directory()) => {
+    if (!dir) return
     try {
-      await api.enable({ directory: directory() })
+      await api.enable({ directory: dir })
       ctx.toast.show({ variant: "success", title: ctx.t("toast.enabled") })
-      await Promise.all([loadProjects(), load()])
+      await load()
     } catch (cause) {
-      fail(cause)
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
   }
 
-  const openTask = (task: TaskView) => {
-    ctx.dialogs.open((dialog) => (
-      <TaskDetail
-        ctx={ctx}
-        directory={directory()}
-        id={task.id}
-        onClose={dialog.close}
-        onChange={() => void load()}
-      />
-    ))
+  const addProject = async () => {
+    try {
+      let dir: string | undefined
+      if (ctx.desktop) {
+        dir = (await ctx.desktop.pick({ directory: true, title: ctx.t("board.addProject.title") }))[0]
+      } else {
+        dir = await ctx.dialogs.prompt({ title: ctx.t("board.addProject.title") })
+      }
+      if (!dir) return
+      ctx.stores.customProjects.update((draft) => {
+        if (!draft.directories.includes(dir!)) draft.directories.push(dir!)
+      })
+      await api.enable({ directory: dir })
+      ctx.stores.selected.update((draft) => {
+        draft.directory = dir!
+      })
+      await load()
+    } catch (cause) {
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+    }
   }
 
-  const tasks = (status: string) => {
+  const select = (dir: string) => {
+    ctx.stores.selected.update((draft) => {
+      draft.directory = dir
+    })
+    setLoading(true)
+    void load()
+  }
+
+  const scoped = (): ScopedTask[] => {
+    if (all()) {
+      return boards().flatMap((value) =>
+        value.tasks.map((task) => ({ task, directory: value.directory, project: value.name })),
+      )
+    }
     const value = board()
-    if (!value) return []
-    return value.tasks
-      .filter((task) => task.status === status)
-      .sort((a, b) => a.priority - b.priority || a.created.localeCompare(b.created))
+    if (!value?.exists) return []
+    return value.tasks.map((task) => ({ task, directory: value.directory, project: value.name }))
+  }
+
+  const visible = (status?: string) => {
+    const term = query().trim().toLowerCase()
+    return scoped()
+      .filter((item) => (status ? item.task.status === status : true))
+      .filter((item) => {
+        if (filter() === "needs") return item.task.status === "needs_review"
+        if (filter() === "running") return item.task.status === "in_progress"
+        return true
+      })
+      .filter((item) => {
+        if (!term) return true
+        return [item.task.id, item.task.title, item.task.body, item.project, item.task.labels.join(" ")]
+          .join(" ")
+          .toLowerCase()
+          .includes(term)
+      })
+      .sort((a, b) => {
+        if (a.task.status === "done" && b.task.status === "done") {
+          return b.task.updated.localeCompare(a.task.updated)
+        }
+        return a.task.priority - b.task.priority || a.task.created.localeCompare(b.task.created)
+      })
+  }
+
+  const counts = () => {
+    const current = { inbox: 0, ready: 0, in_progress: 0, needs_review: 0, blocked: 0, done: 0, cancelled: 0 }
+    const source = all() ? boards().map((value) => value.counts) : board()?.exists ? [board()!.counts] : []
+    for (const value of source) {
+      current.inbox += value.inbox
+      current.ready += value.ready
+      current.in_progress += value.in_progress
+      current.needs_review += value.needs_review
+      current.blocked += value.blocked
+      current.done += value.done
+      current.cancelled += value.cancelled
+    }
+    return current
   }
 
   const drop = (event: DragEvent, status: string) => {
     event.preventDefault()
-    const id = event.dataTransfer?.getData("text/plain")
-    if (!id) return
-    const task = board()?.tasks.find((value) => value.id === id)
-    if (!task || task.status === status) return
-    void move(task, status)
+    const raw =
+      event.dataTransfer?.getData("application/x-openkaban") || event.dataTransfer?.getData("text/plain") || ""
+    if (!raw) return
+    let item: ScopedTask | undefined
+    try {
+      const parsed = JSON.parse(raw) as { directory?: string; id?: string }
+      item = scoped().find(
+        (value) =>
+          value.task.id === parsed.id &&
+          (!parsed.directory || value.directory.toLowerCase() === parsed.directory.toLowerCase()),
+      )
+    } catch {
+      item = scoped().find((value) => value.task.id === raw)
+    }
+    if (!item || item.task.status === status) return
+    if (!(DROP_TARGETS[status] ?? []).includes(item.task.status)) {
+      ctx.toast.show({ variant: "default", title: ctx.t("task.moveNotAllowed") })
+      return
+    }
+    void move(item, status as TaskView["status"])
   }
+
+  const dragData = (item: ScopedTask) => JSON.stringify({ directory: item.directory, id: item.task.id })
+
+  createEffect(() => {
+    const compose = ctx.stores.compose.value
+    if (compose.request <= compose.consumed) return
+    ctx.stores.compose.update((draft) => {
+      draft.consumed = draft.request
+    })
+    openCreate(compose.directory, compose.title)
+  })
+
+  onMount(() => {
+    void load()
+    const timer = setInterval(() => void load(), 10_000)
+    let off: () => void = () => {}
+    try {
+      off = api.events.on("changed", (event) => {
+        const dir = event.data.directory?.toLowerCase()
+        if (!dir || all() || dir === selected().toLowerCase()) void load()
+      })
+    } catch {
+      /* polling covers an older host without RPC events */
+    }
+    onCleanup(() => {
+      clearInterval(timer)
+      off()
+    })
+  })
 
   return (
     <div class="ok-shell">
-      <div class="ok-header">
-        <div class="ok-title">
-          {ctx.t("title")}
-          <Show when={(board()?.counts.needs_review ?? 0) > 0}>
-            <span class="ok-badge">{board()?.counts.needs_review} {ctx.t("board.needs")}</span>
+      <div class="ok-topbar">
+        <div class="ok-brand">
+          <span class="ok-brand-mark">K</span>
+          <span class="ok-brand-name">{ctx.t("title")}</span>
+          <Show when={counts().needs_review > 0}>
+            <span class="ok-badge">{counts().needs_review} {ctx.t("board.needs")}</span>
+          </Show>
+          <Show when={counts().in_progress > 0}>
+            <span class="ok-badge blue">{counts().in_progress} {ctx.t("board.workers")}</span>
           </Show>
           <Show when={board()?.paused}>
             <span class="ok-badge muted">{ctx.t("board.paused")}</span>
           </Show>
         </div>
+        <div class="ok-actions">
+          <button class="ok-button primary" onClick={() => openCreate()}>+ {ctx.t("board.newTask")}</button>
+          <button class="ok-icon-button" title={ctx.t("board.refresh")} onClick={() => void load()}>↻</button>
+        </div>
+      </div>
+
+      <div class="ok-scopebar">
         <select
-          class="ok-select"
-          value={directory()}
-          onChange={(event) => {
-            const value = event.currentTarget.value
-            ctx.stores.selected.update((draft) => {
-              draft.directory = value
-            })
-          }}
+          class="ok-select ok-scope"
+          value={selected()}
+          onChange={(event) => select(event.currentTarget.value)}
         >
+          <option value="">{ctx.t("board.all")}</option>
           <For each={projects()}>
             {(project) => (
               <option value={project.directory}>
-                {project.name}{project.exists ? "" : " (not enabled)"}
+                {project.name}
+                {project.exists ? "" : " (" + ctx.t("board.projectMissing") + ")"}
               </option>
             )}
           </For>
         </select>
-        <button class="ok-button" onClick={() => void load()} title={ctx.t("board.refresh")}>↻</button>
+        <button class="ok-button" onClick={() => void addProject()}>+ {ctx.t("board.addProject")}</button>
+        <Show when={selected() && board()?.exists}>
+          <button class="ok-button" onClick={() => void triage()}>{ctx.t("board.plan")}</button>
+          <button class="ok-button" onClick={() => void togglePause()}>
+            {board()?.paused ? ctx.t("board.resume") : ctx.t("board.pause")}
+          </button>
+        </Show>
       </div>
 
-      <Show when={board()}>
-        {(value) => (
-          <Show
-            when={value().exists}
-            fallback={
-              <div class="ok-enable">
-                <div>{ctx.t("board.notEnabled")}</div>
-                <button class="ok-button primary" onClick={() => void enable()}>
-                  {ctx.t("board.enable")}
-                </button>
-              </div>
-            }
-          >
-            <div class="ok-stats">
-              <span>{value().counts.ready} {ctx.t("status.ready").toLowerCase()}</span>
-              <span>{value().counts.in_progress} {ctx.t("board.workers")}</span>
-              <span>{value().counts.done} {ctx.t("status.done").toLowerCase()}</span>
-              <Show when={(value().errors?.length ?? 0) > 0}>
-                <span class="ok-error">{value().errors.length} invalid file(s)</span>
-              </Show>
-            </div>
-
-            <div class="ok-header">
-              <button class="ok-button" onClick={() => void triage()}>{ctx.t("board.plan")}</button>
-              <button class="ok-button" onClick={() => void togglePause()}>
-                {value().paused ? ctx.t("board.resume") : ctx.t("board.pause")}
+      <Show when={all() && enabled().length > 0}>
+        <div class="ok-projectrail">
+          <button class={"ok-projectchip" + (all() ? " active" : "")} onClick={() => select("")}>
+            <span class="ok-project-dot" style={{ background: "currentColor" }} />
+            {ctx.t("board.all")}
+            <span class="ok-project-count">{enabled().length}</span>
+          </button>
+          <For each={enabled()}>
+            {(project) => (
+              <button class="ok-projectchip" onClick={() => select(project.directory)} title={project.directory}>
+                <span class="ok-project-dot" style={{ background: `hsl(${hue(project.name)} 70% 55%)` }} />
+                {project.name}
+                <Show when={project.needsReview > 0}>
+                  <span class="ok-project-count warn">{project.needsReview}</span>
+                </Show>
               </button>
-              <Show when={value().config.autonomy === "strict"}>
-                <span class="ok-muted">Strict: approve each task in Inbox by dragging it to Ready.</span>
-              </Show>
-            </div>
+            )}
+          </For>
+        </div>
+      </Show>
 
-            <div class="ok-quickadd">
+      <div class="ok-toolbar">
+        <input
+          class="ok-input ok-search"
+          placeholder={ctx.t("board.search")}
+          value={query()}
+          onInput={(event) => setQuery(event.currentTarget.value)}
+        />
+        <div class="ok-filter">
+          <button class={"ok-filter-chip" + (filter() === "all" ? " active" : "")} onClick={() => setFilter("all")}>
+            {ctx.t("board.filter.all")}
+          </button>
+          <button class={"ok-filter-chip" + (filter() === "needs" ? " active" : "")} onClick={() => setFilter("needs")}>
+            {ctx.t("board.filter.needs")} <Show when={counts().needs_review > 0}>{counts().needs_review}</Show>
+          </button>
+          <button
+            class={"ok-filter-chip" + (filter() === "running" ? " active" : "")}
+            onClick={() => setFilter("running")}
+          >
+            {ctx.t("board.filter.running")} <Show when={counts().in_progress > 0}>{counts().in_progress}</Show>
+          </button>
+        </div>
+        <div class="ok-stats">
+          <span><b>{scoped().length}</b> {ctx.t("board.tasks")}</span>
+          <span><b>{counts().ready}</b> {ctx.t("status.ready").toLowerCase()}</span>
+          <span><b>{counts().done}</b> {ctx.t("status.done").toLowerCase()}</span>
+        </div>
+      </div>
+
+      <Show when={error()}>
+        <div class="ok-error">{ctx.t("board.error")} {error()}</div>
+      </Show>
+
+      <Show when={!loading() && all() && enabled().length === 0}>
+        <div class="ok-empty">
+          <div class="ok-empty-title">{ctx.t("board.all")}</div>
+          <div class="ok-muted">Enable a project to give it a shared board, or add a folder that is not in OpenCode yet.</div>
+          <div class="ok-row">
+            <button class="ok-button primary" onClick={() => void addProject()}>+ {ctx.t("board.addProject")}</button>
+            <For each={projects().filter((project) => !project.exists).slice(0, 4)}>
+              {(project) => (
+                <button class="ok-button" onClick={() => void enable(project.directory)}>
+                  {ctx.t("board.enableShort")} {project.name}
+                </button>
+              )}
+            </For>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={!loading() && selected() && board() && !board()!.exists}>
+        <div class="ok-empty">
+          <div class="ok-empty-title">{projectName(selected())}</div>
+          <div class="ok-muted">{ctx.t("board.notEnabled")}</div>
+          <button class="ok-button primary" onClick={() => void enable(selected())}>
+            {ctx.t("board.enable")}
+          </button>
+        </div>
+      </Show>
+
+      <Show when={!loading() && (all() ? enabled().length > 0 : !!board()?.exists)}>
+        <div class="ok-columns">
+          <For each={COLUMNS}>
+            {(column) => (
+              <section
+                class={"ok-column" + (column.status === "needs_review" ? " review" : "")}
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={(event) => drop(event, column.status)}
+              >
+                <div class="ok-column-head">
+                  <span class={"ok-column-dot " + column.status} />
+                  <span>{ctx.t(column.labelKey)}</span>
+                  <span class="ok-count">{visible(column.status).length}</span>
+                </div>
+                <For each={visible(column.status)}>
+                  {(item) => (
+                    <article
+                      class={
+                        "ok-card" +
+                        (item.task.status === "needs_review" ? " review" : "") +
+                        (item.task.status === "in_progress" ? " running" : "") +
+                        (item.task.status === "done" ? " done" : "")
+                      }
+                      draggable={item.task.status !== "in_progress"}
+                      onDragStart={(event) => {
+                        event.dataTransfer?.setData("application/x-openkaban", dragData(item))
+                        event.dataTransfer?.setData("text/plain", dragData(item))
+                      }}
+                      onClick={() => openTask(item)}
+                    >
+                      <div class="ok-card-top">
+                        <span class="ok-id">{item.task.id}</span>
+                        <span class={priorityClass(item.task.priority)} title={priorityLabel(item.task.priority)}>
+                          P{item.task.priority}
+                        </span>
+                        <Show when={all()}>
+                          <span class="ok-project-tag" title={item.directory}>
+                            <span
+                              class="ok-project-dot"
+                              style={{ background: `hsl(${hue(item.project)} 70% 55%)` }}
+                            />
+                            {item.project}
+                          </span>
+                        </Show>
+                        <Show when={item.task.status === "in_progress"}>
+                          <span class="ok-spinner" title={ctx.t("status.in_progress")} />
+                        </Show>
+                      </div>
+                      <div class="ok-card-title">{item.task.title}</div>
+                      <Show when={item.task.status === "needs_review" && item.task.review}>
+                        <div class="ok-question">
+                          {item.task.review?.kind === "signoff" ? ctx.t("task.review.signoff") : item.task.review?.question}
+                        </div>
+                      </Show>
+                      <Show when={item.task.status === "done" && item.task.result}>
+                        <div class="ok-result">{item.task.result?.slice(0, 140)}</div>
+                      </Show>
+                      <div class="ok-meta">
+                        <Show when={item.task.labels.length > 0}>
+                          <For each={item.task.labels.slice(0, 3)}>
+                            {(label) => <span class="ok-chip">{label}</span>}
+                          </For>
+                        </Show>
+                        <Show when={item.task.attachments.length > 0}>
+                          <span class="ok-chip">📎 {item.task.attachments.length}</span>
+                        </Show>
+                        <Show when={item.task.depends_on.length > 0}>
+                          <span class="ok-chip">↳ {item.task.depends_on.length}</span>
+                        </Show>
+                        <Show when={item.task.assignee}>
+                          <span class="ok-muted">{item.task.assignee}</span>
+                        </Show>
+                      </div>
+                      <Show when={item.task.status === "ready"}>
+                        <button
+                          class="ok-card-action"
+                          title={ctx.t("task.start")}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            void start(item)
+                          }}
+                        >
+                          ▶
+                        </button>
+                      </Show>
+                    </article>
+                  )}
+                </For>
+                <Show when={visible(column.status).length === 0}>
+                  <div class="ok-column-empty">{ctx.t("board.noTasks")}</div>
+                </Show>
+              </section>
+            )}
+          </For>
+        </div>
+      </Show>
+
+      <Show when={loading() && scoped().length === 0}>
+        <div class="ok-center">
+          <ctx.ui.Loader size="normal" />
+        </div>
+      </Show>
+    </div>
+  )
+}
+
+function CreateTask(props: {
+  ctx: Ctx
+  projects: ProjectView[]
+  defaultDirectory: string
+  initialTitle: string
+  onClose: () => void
+  onCreated: () => void
+}) {
+  const ctx = props.ctx
+  const api = boardClient(ctx)
+  const [directory, setDirectory] = createSignal(props.defaultDirectory)
+  const [title, setTitle] = createSignal(props.initialTitle)
+  const [body, setBody] = createSignal("")
+  const [priority, setPriority] = createSignal(2)
+  const [kind, setKind] = createSignal<"task" | "goal">("task")
+  const [risk, setRisk] = createSignal<"normal" | "high">("normal")
+  const [assignee, setAssignee] = createSignal("")
+  const [labels, setLabels] = createSignal("")
+  const [touches, setTouches] = createSignal("")
+  const [depends, setDepends] = createSignal("")
+  const [files, setFiles] = createSignal<string[]>([])
+  const [busy, setBusy] = createSignal(false)
+
+  const projectOptions = () => {
+    const list = [...props.projects]
+    if (directory() && !list.some((project) => project.directory === directory())) {
+      list.unshift({ directory: directory(), name: dirName(directory()), exists: true, paused: false, counts: {} as never, needsReview: 0 })
+    }
+    return list
+  }
+
+  const addFiles = async () => {
+    if (!ctx.desktop) {
+      ctx.toast.show({ variant: "default", title: ctx.t("create.files.unsupported") })
+      return
+    }
+    try {
+      const picked = await ctx.desktop.pick({ multiple: true, title: ctx.t("create.files.pick") })
+      setFiles([...new Set([...files(), ...picked])])
+    } catch (cause) {
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+    }
+  }
+
+  const dropped = (event: DragEvent) => {
+    event.preventDefault()
+    const paths = [...(event.dataTransfer?.files ?? [])]
+      .map((file) => (file as File & { path?: string }).path)
+      .filter((value): value is string => !!value)
+    if (!paths.length) {
+      ctx.toast.show({ variant: "default", title: ctx.t("create.files.unsupported") })
+      return
+    }
+    setFiles([...new Set([...files(), ...paths])])
+  }
+
+  const submit = async () => {
+    const value = title().trim()
+    if (!value || busy()) return
+    const dir = directory()
+    if (!dir) return
+    setBusy(true)
+    try {
+      const project = props.projects.find((item) => item.directory === dir)
+      if (project && !project.exists) await api.enable({ directory: dir })
+      const result = await api.create(
+        compact({
+          directory: dir,
+          title: value,
+          body: body().trim() || undefined,
+          priority: priority() as 0 | 1 | 2 | 3,
+          kind: kind(),
+          risk: risk(),
+          assignee: assignee().trim() || undefined,
+          labels: splitList(labels()),
+          touches: splitList(touches()),
+          depends_on: splitList(depends()).map((id) => id.toUpperCase()),
+          attachments: files().map((path) => ({ path })),
+        }),
+      )
+      ctx.stores.customProjects.update((draft) => {
+        if (!draft.directories.includes(dir)) draft.directories.push(dir)
+      })
+      ctx.toast.show({
+        variant: "success",
+        title: ctx.t("create.added"),
+        description: result.id + " · " + dirName(dir),
+      })
+      props.onCreated()
+      props.onClose()
+    } catch (cause) {
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <ctx.ui.Dialog
+      title={ctx.t("create.title")}
+      description={ctx.t("create.description")}
+      size="x-large"
+      footer={
+        <>
+          <ctx.ui.Button variant="neutral" onClick={props.onClose}>
+            {ctx.t("create.cancel")}
+          </ctx.ui.Button>
+          <ctx.ui.Button variant="contrast" onClick={() => void submit()} disabled={busy() || !title().trim()}>
+            {ctx.t("create.submit")}
+          </ctx.ui.Button>
+        </>
+      }
+    >
+      <div class="ok-create">
+        <div class="ok-field">
+          <label class="ok-label">{ctx.t("create.titleField")}</label>
+          <input
+            class="ok-input"
+            autofocus
+            placeholder={ctx.t("create.titlePlaceholder")}
+            value={title()}
+            onInput={(event) => setTitle(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void submit()
+            }}
+          />
+        </div>
+
+        <div class="ok-grid-2">
+          <div class="ok-field">
+            <label class="ok-label">{ctx.t("create.project")}</label>
+            <select class="ok-select" value={directory()} onChange={(event) => setDirectory(event.currentTarget.value)}>
+              <For each={projectOptions()}>
+                {(project) => (
+                  <option value={project.directory}>
+                    {project.name}
+                    {project.exists ? "" : " (" + ctx.t("board.projectMissing") + ")"}
+                  </option>
+                )}
+              </For>
+            </select>
+          </div>
+          <div class="ok-field">
+            <label class="ok-label">{ctx.t("create.priority")}</label>
+            <select class="ok-select" value={String(priority())} onChange={(event) => setPriority(Number(event.currentTarget.value))}>
+              <option value="0">P0 · {priorityLabel(0)}</option>
+              <option value="1">P1 · {priorityLabel(1)}</option>
+              <option value="2">P2 · {priorityLabel(2)}</option>
+              <option value="3">P3 · {priorityLabel(3)}</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="ok-field">
+          <label class="ok-label">{ctx.t("create.bodyField")}</label>
+          <textarea
+            class="ok-input ok-textarea"
+            rows={7}
+            placeholder={ctx.t("create.bodyPlaceholder")}
+            value={body()}
+            onInput={(event) => setBody(event.currentTarget.value)}
+          />
+        </div>
+
+        <details class="ok-advanced">
+          <summary>{ctx.t("create.advanced")}</summary>
+          <div class="ok-grid-2">
+            <div class="ok-field">
+              <label class="ok-label">{ctx.t("create.kind")}</label>
+              <select class="ok-select" value={kind()} onChange={(event) => setKind(event.currentTarget.value as "task" | "goal")}>
+                <option value="task">{ctx.t("create.kind.task")}</option>
+                <option value="goal">{ctx.t("create.kind.goal")}</option>
+              </select>
+            </div>
+            <div class="ok-field">
+              <label class="ok-label">{ctx.t("create.risk")}</label>
+              <select class="ok-select" value={risk()} onChange={(event) => setRisk(event.currentTarget.value as "normal" | "high")}>
+                <option value="normal">{ctx.t("create.risk.normal")}</option>
+                <option value="high">{ctx.t("create.risk.high")}</option>
+              </select>
+            </div>
+            <div class="ok-field">
+              <label class="ok-label">{ctx.t("create.assignee")} <span class="ok-optional">{ctx.t("create.optional")}</span></label>
               <input
                 class="ok-input"
-                placeholder={ctx.t("board.quickadd")}
-                value={title()}
-                onInput={(event) => setTitle(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void addTask()
-                }}
+                placeholder={ctx.t("create.assigneePlaceholder")}
+                value={assignee()}
+                onInput={(event) => setAssignee(event.currentTarget.value)}
               />
-              <button class="ok-button primary" onClick={() => void addTask()}>{ctx.t("board.add")}</button>
             </div>
+            <div class="ok-field">
+              <label class="ok-label">{ctx.t("create.labels")} <span class="ok-optional">{ctx.t("create.optional")}</span></label>
+              <input
+                class="ok-input"
+                placeholder={ctx.t("create.labels.placeholder")}
+                value={labels()}
+                onInput={(event) => setLabels(event.currentTarget.value)}
+              />
+            </div>
+            <div class="ok-field">
+              <label class="ok-label">{ctx.t("create.touches")} <span class="ok-optional">{ctx.t("create.optional")}</span></label>
+              <input
+                class="ok-input"
+                placeholder={ctx.t("create.touches.placeholder")}
+                value={touches()}
+                onInput={(event) => setTouches(event.currentTarget.value)}
+              />
+            </div>
+            <div class="ok-field">
+              <label class="ok-label">{ctx.t("create.depends")} <span class="ok-optional">{ctx.t("create.optional")}</span></label>
+              <input
+                class="ok-input"
+                placeholder={ctx.t("create.depends.placeholder")}
+                value={depends()}
+                onInput={(event) => setDepends(event.currentTarget.value)}
+              />
+            </div>
+          </div>
+        </details>
 
-            <Show when={error()}>
-              <div class="ok-error">{ctx.t("board.error")} {error()}</div>
-            </Show>
-
-            <div class="ok-columns">
-              <For each={COLUMNS}>
-                {(column) => (
-                  <section
-                    class={"ok-column" + (column.status === "needs_review" ? " review" : "")}
-                    onDragOver={(event) => event.preventDefault()}
-                    onDrop={(event) => drop(event, column.status)}
-                  >
-                    <div class="ok-column-head">
-                      <span>{ctx.t(column.labelKey)}</span>
-                      <span class="ok-count">{tasks(column.status).length}</span>
-                    </div>
-                    <For each={tasks(column.status)}>
-                      {(task) => (
-                        <article
-                          class={
-                            "ok-card" +
-                            (task.status === "needs_review" ? " review" : "") +
-                            (task.status === "in_progress" ? " running" : "")
-                          }
-                          draggable={task.status !== "in_progress"}
-                          onDragStart={(event) => event.dataTransfer?.setData("text/plain", task.id)}
-                          onClick={() => openTask(task)}
-                        >
-                          <div class="ok-card-top">
-                            <span class="ok-id">{task.id}</span>
-                            <span class={priorityClass(task.priority)}>P{task.priority}</span>
-                            <Show when={task.status === "in_progress"}>
-                              <span class="ok-spinner" title={ctx.t("status.in_progress")} />
-                            </Show>
-                            <Show when={task.assignee}>
-                              <span class="ok-muted">{task.assignee}</span>
-                            </Show>
-                          </div>
-                          <div class="ok-card-title">{task.title}</div>
-                          <Show when={task.status === "needs_review" && task.review}>
-                            <div class="ok-question">
-                              {task.review?.kind === "signoff" ? ctx.t("task.review.signoff") : task.review?.question}
-                            </div>
-                          </Show>
-                          <Show when={task.status === "done" && task.result}>
-                            <div class="ok-muted">{task.result?.slice(0, 120)}</div>
-                          </Show>
-                          <div class="ok-meta">
-                            <Show when={task.labels.length > 0}>
-                              <For each={task.labels.slice(0, 3)}>
-                                {(label) => <span class="ok-chip">{label}</span>}
-                              </For>
-                            </Show>
-                            <Show when={task.depends_on.length > 0}>
-                              <span class="ok-chip">↳ {task.depends_on.length}</span>
-                            </Show>
-                            <Show when={task.touches.length > 0}>
-                              <span class="ok-chip">{task.touches[0]}</span>
-                            </Show>
-                          </div>
-                        </article>
-                      )}
-                    </For>
-                    <Show when={tasks(column.status).length === 0}>
-                      <div class="ok-muted">{ctx.t("board.empty")}</div>
-                    </Show>
-                  </section>
+        <div class="ok-field">
+          <label class="ok-label">{ctx.t("create.files")}</label>
+          <div class="ok-dropzone" onDragOver={(event) => event.preventDefault()} onDrop={dropped}>
+            <div class="ok-muted">{ctx.t("create.files.drop")}</div>
+            <button class="ok-button" onClick={() => void addFiles()}>+ {ctx.t("create.files.add")}</button>
+          </div>
+          <Show when={files().length > 0}>
+            <div class="ok-files">
+              <For each={files()}>
+                {(file) => (
+                  <span class="ok-filechip" title={file}>
+                    {dirName(file)}
+                    <button
+                      class="ok-file-remove"
+                      title={ctx.t("task.files.remove")}
+                      onClick={() => setFiles(files().filter((value) => value !== file))}
+                    >
+                      ×
+                    </button>
+                  </span>
                 )}
               </For>
             </div>
           </Show>
-        )}
-      </Show>
-
-      <Show when={!board() && loading()}>
-        <div style={{ display: "flex", "justify-content": "center", padding: "24px" }}>
-          <ctx.ui.Loader size="normal" />
+          <div class="ok-hint">{ctx.t("create.files.hint")}</div>
         </div>
-      </Show>
-      <Show when={!board() && !loading() && error()}>
-        <div class="ok-error">{ctx.t("board.error")} {error()}</div>
-      </Show>
-    </div>
+      </div>
+    </ctx.ui.Dialog>
   )
 }
 
 function TaskDetail(props: {
   ctx: Ctx
   directory: string
+  project: string
   id: string
   onClose: () => void
   onChange: () => void
@@ -354,11 +857,33 @@ function TaskDetail(props: {
   const [answer, setAnswer] = createSignal("")
   const [note, setNote] = createSignal("")
   const [busy, setBusy] = createSignal(false)
+  const [title, setTitle] = createSignal("")
+  const [body, setBody] = createSignal("")
+  const [priority, setPriority] = createSignal(2)
+  const [kind, setKind] = createSignal<"task" | "goal">("task")
+  const [risk, setRisk] = createSignal<"normal" | "high">("normal")
+  const [assignee, setAssignee] = createSignal("")
+  const [labels, setLabels] = createSignal("")
+  const [touches, setTouches] = createSignal("")
+  const [depends, setDepends] = createSignal("")
+
+  const hydrate = (value: TaskView) => {
+    setTask(value)
+    setTitle(value.title)
+    setBody(value.body)
+    setPriority(value.priority)
+    setKind(value.kind)
+    setRisk(value.risk)
+    setAssignee(value.assignee ?? "")
+    setLabels(value.labels.join(", "))
+    setTouches(value.touches.join(", "))
+    setDepends(value.depends_on.join(", "))
+  }
 
   const refresh = async () => {
     try {
       const result = await api.task({ directory: props.directory, id: props.id })
-      setTask(result.task)
+      hydrate(result.task)
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
@@ -374,6 +899,41 @@ function TaskDetail(props: {
       props.onChange()
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const save = async () => {
+    const current = task()
+    if (!current) return
+    const patch: Record<string, unknown> = {}
+    if (title().trim() && title().trim() !== current.title) patch.title = title().trim()
+    if (body() !== current.body) patch.body = body()
+    if (priority() !== current.priority) patch.priority = priority()
+    if (kind() !== current.kind) patch.kind = kind()
+    if (risk() !== current.risk) patch.risk = risk()
+    if (assignee().trim() !== (current.assignee ?? "")) patch.assignee = assignee().trim()
+    if (splitList(labels()).join(",") !== current.labels.join(",")) patch.labels = splitList(labels())
+    if (splitList(touches()).join(",") !== current.touches.join(",")) patch.touches = splitList(touches())
+    if (splitList(depends()).join(",") !== current.depends_on.join(",")) {
+      patch.depends_on = splitList(depends()).map((id) => id.toUpperCase())
+    }
+    if (Object.keys(patch).length === 0) return
+    setBusy(true)
+    try {
+      await api.update({ directory: props.directory, id: props.id, revision: current.revision, patch })
+      ctx.toast.show({ variant: "success", title: ctx.t("task.saved") })
+      await refresh()
+      props.onChange()
+    } catch (cause) {
+      const message = errorText(cause)
+      ctx.toast.show({
+        variant: "error",
+        title: ctx.t("toast.error"),
+        description: /changed|revision/i.test(message) ? ctx.t("task.revisionConflict") : message,
+      })
+      await refresh()
     } finally {
       setBusy(false)
     }
@@ -404,30 +964,94 @@ function TaskDetail(props: {
     if (text) sendAnswer(text)
   }
 
+  const addFiles = async () => {
+    if (!ctx.desktop) {
+      ctx.toast.show({ variant: "default", title: ctx.t("create.files.unsupported") })
+      return
+    }
+    try {
+      const picked = await ctx.desktop.pick({ multiple: true, title: ctx.t("create.files.pick") })
+      if (!picked.length) return
+      setBusy(true)
+      for (const path of picked) {
+        await api.attach({ directory: props.directory, id: props.id, path })
+      }
+      await refresh()
+      props.onChange()
+      ctx.toast.show({ variant: "success", title: ctx.t("task.saved") })
+    } catch (cause) {
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const dropped = async (event: DragEvent) => {
+    event.preventDefault()
+    const paths = [...(event.dataTransfer?.files ?? [])]
+      .map((file) => (file as File & { path?: string }).path)
+      .filter((value): value is string => !!value)
+    if (!paths.length) {
+      ctx.toast.show({ variant: "default", title: ctx.t("create.files.unsupported") })
+      return
+    }
+    setBusy(true)
+    try {
+      for (const path of paths) {
+        await api.attach({ directory: props.directory, id: props.id, path })
+      }
+      await refresh()
+      props.onChange()
+    } catch (cause) {
+      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const removeFile = (path: string) => {
+    void act(async () => {
+      await api.detach({ directory: props.directory, id: props.id, path })
+    })
+  }
+
+  const reveal = (path: string) => {
+    void ctx.desktop?.reveal(path)
+  }
+
   return (
     <ctx.ui.Dialog
       title={props.id}
       description={task()?.title}
-      size="large"
+      size="x-large"
       footer={
-        <ctx.ui.Button variant="contrast" onClick={props.onClose}>
-          {ctx.t("task.close")}
-        </ctx.ui.Button>
+        <>
+          <ctx.ui.Button variant="neutral" onClick={props.onClose}>
+            {ctx.t("task.close")}
+          </ctx.ui.Button>
+          <ctx.ui.Button variant="contrast" onClick={() => void save()} disabled={busy()}>
+            {ctx.t("task.save")}
+          </ctx.ui.Button>
+        </>
       }
     >
       <Show when={task()} fallback={<ctx.ui.Loader size="normal" />}>
         {(value) => (
           <div class="ok-detail">
             <div class="ok-detail-head">
+              <span class={"ok-chip status-" + value().status}>{ctx.t("status." + value().status)}</span>
               <span class={priorityClass(value().priority)}>P{value().priority}</span>
-              <span class="ok-chip">{ctx.t("status." + value().status)}</span>
+              <span class="ok-chip">{props.project}</span>
               <Show when={value().assignee}>
                 <span class="ok-chip">{value().assignee}</span>
               </Show>
               <Show when={value().risk === "high"}>
-                <span class="ok-chip">high risk</span>
+                <span class="ok-chip danger">high risk</span>
               </Show>
               <For each={value().labels}>{(label) => <span class="ok-chip">{label}</span>}</For>
+              <span class="ok-muted">rev {value().revision}</span>
             </div>
 
             <Show when={value().status === "needs_review" && value().review}>
@@ -485,20 +1109,119 @@ function TaskDetail(props: {
               </div>
             </Show>
 
-            <div class="ok-detail-section">
-              <div class="ok-detail-label">{ctx.t("task.body")}</div>
-              <ctx.ui.Markdown text={value().body} />
+            <div class="ok-detail-grid">
+              <div class="ok-field">
+                <label class="ok-label">{ctx.t("create.titleField")}</label>
+                <input class="ok-input" value={title()} onInput={(event) => setTitle(event.currentTarget.value)} />
+              </div>
+              <div class="ok-field">
+                <label class="ok-label">{ctx.t("task.status")}</label>
+                <span class={"ok-chip status-" + value().status}>{ctx.t("status." + value().status)}</span>
+              </div>
             </div>
+
+            <div class="ok-field">
+              <label class="ok-label">{ctx.t("task.description")}</label>
+              <textarea
+                class="ok-input ok-textarea"
+                rows={10}
+                value={body()}
+                onInput={(event) => setBody(event.currentTarget.value)}
+              />
+            </div>
+
+            <details class="ok-advanced" open>
+              <summary>{ctx.t("task.details")}</summary>
+              <div class="ok-grid-2">
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.priority")}</label>
+                  <select class="ok-select" value={String(priority())} onChange={(event) => setPriority(Number(event.currentTarget.value))}>
+                    <option value="0">P0 · {priorityLabel(0)}</option>
+                    <option value="1">P1 · {priorityLabel(1)}</option>
+                    <option value="2">P2 · {priorityLabel(2)}</option>
+                    <option value="3">P3 · {priorityLabel(3)}</option>
+                  </select>
+                </div>
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.kind")}</label>
+                  <select class="ok-select" value={kind()} onChange={(event) => setKind(event.currentTarget.value as "task" | "goal")}>
+                    <option value="task">{ctx.t("create.kind.task")}</option>
+                    <option value="goal">{ctx.t("create.kind.goal")}</option>
+                  </select>
+                </div>
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.risk")}</label>
+                  <select class="ok-select" value={risk()} onChange={(event) => setRisk(event.currentTarget.value as "normal" | "high")}>
+                    <option value="normal">{ctx.t("create.risk.normal")}</option>
+                    <option value="high">{ctx.t("create.risk.high")}</option>
+                  </select>
+                </div>
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.assignee")}</label>
+                  <input class="ok-input" value={assignee()} onInput={(event) => setAssignee(event.currentTarget.value)} />
+                </div>
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.labels")}</label>
+                  <input class="ok-input" value={labels()} onInput={(event) => setLabels(event.currentTarget.value)} />
+                </div>
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.touches")}</label>
+                  <input class="ok-input" value={touches()} onInput={(event) => setTouches(event.currentTarget.value)} />
+                </div>
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.depends")}</label>
+                  <input class="ok-input" value={depends()} onInput={(event) => setDepends(event.currentTarget.value)} />
+                </div>
+                <div class="ok-field">
+                  <label class="ok-label">{ctx.t("task.path")}</label>
+                  <button class="ok-path" title={value().file} onClick={() => reveal(value().file)}>
+                    {value().file.replace(/^.*[\\/]/, "")}
+                  </button>
+                </div>
+              </div>
+            </details>
+
+            <div class="ok-detail-section">
+              <div class="ok-detail-label">{ctx.t("task.attachments")}</div>
+              <div class="ok-dropzone compact" onDragOver={(event) => event.preventDefault()} onDrop={(event) => void dropped(event)}>
+                <Show when={value().attachments.length > 0} fallback={<div class="ok-muted">{ctx.t("task.files.empty")}</div>}>
+                  <div class="ok-files">
+                    <For each={value().attachments}>
+                      {(file) => (
+                        <span class="ok-filechip" title={file.path}>
+                          {file.mime?.startsWith("image/") ? "🖼" : "📄"} {file.name}
+                          <button class="ok-file-remove" title={ctx.t("task.files.open")} onClick={() => reveal(projectPath(props.directory, file.path))}>
+                            ↗
+                          </button>
+                          <button class="ok-file-remove" title={ctx.t("task.files.remove")} disabled={busy()} onClick={() => removeFile(file.path)}>
+                            ×
+                          </button>
+                        </span>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+              <div class="ok-row">
+                <button class="ok-button" onClick={() => void addFiles()} disabled={busy()}>+ {ctx.t("task.files.add")}</button>
+                <span class="ok-hint">{ctx.t("create.files.hint")}</span>
+              </div>
+            </div>
+
+            <Show when={value().status === "done" && value().result}>
+              <div class="ok-detail-section">
+                <div class="ok-detail-label">{ctx.t("task.result")}</div>
+                <ctx.ui.Markdown text={value().result ?? ""} />
+              </div>
+            </Show>
 
             <Show when={value().status === "blocked" && value().blocked_reason}>
               <div class="ok-error">{value().blocked_reason}</div>
             </Show>
 
-            <div class="ok-row" style={{ "flex-wrap": "wrap" }}>
+            <div class="ok-row wrap">
               <Show when={value().status === "inbox"}>
-                <button class="ok-button primary" disabled={busy()} onClick={() => move("ready")}>
-                  {ctx.t("status.ready")}
-                </button>
+                <button class="ok-button primary" disabled={busy()} onClick={() => move("ready")}>{ctx.t("status.ready")}</button>
               </Show>
               <Show when={value().status === "ready"}>
                 <button
@@ -514,20 +1237,17 @@ function TaskDetail(props: {
                   {ctx.t("task.start")}
                 </button>
               </Show>
-              <Show when={value().status === "blocked"}>
-                <button class="ok-button" disabled={busy()} onClick={() => move("ready")}>
-                  {ctx.t("status.ready")}
-                </button>
+              <Show when={value().status === "blocked" || value().status === "cancelled"}>
+                <button class="ok-button" disabled={busy()} onClick={() => move("ready")}>{ctx.t("status.ready")}</button>
               </Show>
               <Show when={value().status === "done"}>
-                <button class="ok-button" disabled={busy()} onClick={() => move("ready")}>
-                  {ctx.t("task.reopen")}
-                </button>
+                <button class="ok-button" disabled={busy()} onClick={() => move("ready")}>{ctx.t("task.reopen")}</button>
               </Show>
-              <Show when={value().status !== "done" && value().status !== "cancelled"}>
-                <button class="ok-button" disabled={busy()} onClick={() => move("cancelled")}>
-                  {ctx.t("task.cancel")}
-                </button>
+              <Show when={value().status !== "done" && value().status !== "cancelled" && value().status !== "in_progress"}>
+                <button class="ok-button" disabled={busy()} onClick={() => move("done")}>{ctx.t("status.done")}</button>
+              </Show>
+              <Show when={value().status !== "cancelled"}>
+                <button class="ok-button" disabled={busy()} onClick={() => move("cancelled")}>{ctx.t("task.cancel")}</button>
               </Show>
             </div>
 
@@ -536,7 +1256,7 @@ function TaskDetail(props: {
               <div class="ok-row">
                 <input
                   class="ok-input"
-                  placeholder={ctx.t("task.comment")}
+                  placeholder={ctx.t("task.note")}
                   value={note()}
                   onInput={(event) => setNote(event.currentTarget.value)}
                   onKeyDown={(event) => {
@@ -561,7 +1281,7 @@ function TaskDetail(props: {
                     })
                   }}
                 >
-                  {ctx.t("board.add")}
+                  {ctx.t("task.note.add")}
                 </button>
               </div>
             </div>

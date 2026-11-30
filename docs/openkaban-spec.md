@@ -16,7 +16,7 @@ The original idea is sound, but several parts would have failed or hurt in pract
 
 1. **A board does not run anything.** "Delegate to sub-agents based on the board" needs an active component that claims tasks and starts sessions. Without a dispatcher the board is a passive to-do list. The spec therefore treats the dispatcher as the core of the plugin, with the GUI as a view on top.
 2. **There is no Automations tab to hook.** OpenCode Desktop's GUI plugin SDK (`@opencode/plugin/gui`, experimental) exposes session side-panel tabs, settings pages, titlebar pills, `+` menu items, composer pills, commands and a few window slots. I found no documented navigation slot for the Automations area. The board ships as a side-panel tab plus a titlebar pill, behind a thin host adapter so it can move if a nav slot appears (decision confirmed).
-3. **Panels are session-scoped, boards are project-scoped.** A side-panel tab renders inside a session, but a board belongs to a project. The panel must therefore render the *selected project's* board regardless of the current session, defaulting to the session's project. This is what the project dropdown is for.
+3. **Panels are session-scoped, boards are project-scoped.** A side-panel tab renders inside a session, but a board belongs to a project. The panel therefore renders a persisted project scope independent of the current session, defaulting to an aggregate **All projects** view with a project select and a project rail.
 4. **Autonomous task creation without limits is a runaway loop.** Agents that create tasks that create tasks can burn budget silently. Hard guardrails (depth, rate, attempts, budget, kill switch) are always on, and the autonomy dial only moves the *soft* limits.
 5. **Markdown files with several writers need a concurrency story.** The user (possibly in Obsidian), the GUI, the planner and several workers can all touch the same files. The spec defines one file per task, a single in-process writer, atomic writes, revision checks and a rule for external edits.
 6. **"Needs Review" must not stall the board.** A question blocks only its own task and dependents. Every question carries a default and an optional proceed-after time, so low-risk questions resolve themselves.
@@ -27,7 +27,9 @@ The original idea is sound, but several parts would have failed or hurt in pract
 
 ## 2. Goals and non-goals
 
-**Goals:** project-scoped boards stored as plain Markdown; agent-managed creation, prioritization and delegation; a GUI with per-project switching; a Needs Review lane for anything requiring the user; configurable autonomy; safe by default.
+**Goals:** project-scoped boards stored as plain Markdown; an aggregate desktop board that shows every project at once; agent-managed creation, prioritization and delegation; a GUI with per-project switching and a cross-project view; rich task creation with file attachments; a Needs Review lane for anything requiring the user; configurable autonomy; safe by default.
+
+**v0.2 update:** the official desktop GUI now starts on **All projects**, shows every enabled board with project badges, persists its selected scope globally, and can add a project folder directly. The New task dialog accepts markdown, priority, type, risk, assignee, labels, `touches`, dependencies and files. Attachments are copied to `.openkaban/attachments/<task-id>/` and listed in the worker brief. Agent tools resolve the caller session's project through the session location, so a project-wide panel cannot redirect a worker to the panel's selected project. The Rune board has the same All-projects scope and project select; its task dialog remains title-only for now.
 
 **Non-goals for v1:** a TUI board (the tools and core library are reusable for one later), multi-user sync, an always-on daemon that runs with Desktop closed, and time tracking or reporting.
 
@@ -45,7 +47,7 @@ One npm package, three runtime parts, one pure core library.
 |---|---|---|
 | `core` | imported by server only | Schema, parser/serializer, store, state machine, locking, index cache, ID allocation. No OpenCode imports, fully unit-testable. |
 | Server part | OpenCode's background server | Agent tools, dispatcher, event hooks, guardrails, RPC for the GUI. The only writer to `.openkaban/`. |
-| GUI `setup` | every desktop window | Board panel, project dropdown, titlebar pill, commands, settings page. Reads and mutates only through RPC. |
+| GUI `setup` | every desktop window | Board panel, all-projects scope, project rail, titlebar pill, commands, settings page. Reads and mutates only through RPC. |
 | GUI `main` | Electron main process | Optional file watcher that emits change events to windows via `Ipc`, with a polling fallback. |
 
 Rationale for one package with `src/core`, `src/server`, `src/gui`: the GUI bundle must be a single CJS file and cannot use Node's filesystem in windows, so core is bundled into the server part and the GUI imports only its types. A monorepo adds ceremony without benefit at this size.
@@ -59,6 +61,8 @@ The single-writer rule is the backbone: every mutation, whether from an agent to
   config.yml            board settings, autonomy, agents map, limits
   tasks/
     OK-0042-add-rate-limiting.md
+  attachments/
+    OK-0042/              files copied from the New task dialog
   activity/
     2026-12.jsonl       append-only event log (one JSON object per line)
   ids/                  reservation markers for ID allocation (gitignored)
@@ -175,17 +179,17 @@ The dispatcher lives in the server part and runs on a timer plus event triggers 
 
 **Layout:** columns Inbox, Ready, In Progress, **Needs Review**, Blocked, Done (collapsed by default, with Cancelled in an archive filter). Cards show ID, title, priority chip, assignee agent, labels, dependency indicator and a live "running" spinner. Needs Review is visually distinct and sorted first.
 
-**Project dropdown:** lists projects from the sidecar server's synced data that have a `.openkaban/`, plus "Enable OpenKaban for this project…" which scaffolds the folder. Selection persists in a global store; default is the current session's project. All data calls pass the project directory to the RPC layer.
+**Project scope:** the board opens on **All projects**, shows every enabled board in one Kanban with project badges on cards, and offers a project selector plus a project rail. Selection persists in a global store independent of the routed session. **Add project** uses the desktop folder picker and enables a directory even when OpenCode does not list it. All data calls pass the project directory to the RPC layer; the aggregate view uses the `boards` RPC for the app's enabled projects.
 
 **Needs Review card:** shows the question, options as buttons, the agent's recommended default marked, a free-text field and "use default". Answering writes the answer, returns the task to Ready (or In Progress), and the dispatcher resumes. Sign-off cards show the Result and offer Approve / Request changes (with comment, which reopens the task).
 
-**Other surfaces:** quick-add field (title plus optional priority, lands in Inbox); drag-and-drop limited to legal transitions; a titlebar pill showing "N need you" and busy while workers run; a composer pill in a session that is executing a task ("OK-0042 in progress"); a settings page for autonomy, concurrency, budgets and the agent routing map.
+**Other surfaces:** a rich **New task** dialog (title, markdown details, priority, type, risk, assignee, labels, `touches`, dependencies and attachments via picker or drag-and-drop); search and Needs-you/Running filters; inline task editing with revision checks; drag-and-drop limited to legal transitions; a titlebar pill showing "N need you" or running workers; a composer pill in a session that is executing a task ("OK-0042 in progress"); a settings page for autonomy, concurrency, budgets and the agent routing map.
 
 **Freshness:** the main-process watcher emits change events over `Ipc`; windows refetch via RPC. If the push channel is unavailable, windows poll a cheap revision endpoint every few seconds.
 
 ## 11. Security and safety
 
-Task bodies are untrusted input: a planner that summarizes a web page into a task can smuggle instructions into a worker's prompt. Workers run with their agent's normal permissions and the dispatcher never auto-approves beyond the allowlist. All file paths from tools are resolved and confined to the project directory. Secrets must not be written into tasks; the generated `.gitignore` keeps local state out of Git. The activity log makes every agent action attributable.
+Task bodies are untrusted input: a planner that summarizes a web page into a task can smuggle instructions into a worker's prompt. Workers run with their agent's normal permissions and the dispatcher never auto-approves beyond the allowlist. All file paths from tools are resolved and confined to the project directory. Attachments picked by the user are copied into the project; tool-created attachments must already be inside the project. Detach only deletes files under `.openkaban/attachments/`. Secrets must not be written into tasks; the generated `.gitignore` keeps local state out of Git. The activity log makes every agent action attributable.
 
 ## 12. Failure modes
 

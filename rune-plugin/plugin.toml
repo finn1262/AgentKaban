@@ -4,3 +4,6 @@ name = "OpenKaban"
 version = "0.2.0"
 contract = "1.15"
 description = "Agent-managed Kanban board backed by .openkaban Markdown files"
+
+[[stores]]
+name = "scope"
