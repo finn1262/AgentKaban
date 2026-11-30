@@ -38,6 +38,15 @@ const str = (value: unknown, fallback: string) =>
 const bool = (value: unknown, fallback: boolean) =>
   typeof value === "boolean" ? value : fallback
 
+const money = (value: unknown, fallback: number): number => {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : fallback
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value)
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
+  }
+  return fallback
+}
+
 export function normalizeConfig(raw: unknown): BoardConfig {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
   const autonomy =
@@ -54,7 +63,7 @@ export function normalizeConfig(raw: unknown): BoardConfig {
     max_tasks_per_hour: clamp(input.max_tasks_per_hour, DEFAULT_CONFIG.max_tasks_per_hour, 1, 100),
     max_depth: clamp(input.max_depth, DEFAULT_CONFIG.max_depth, 1, 6),
     attempt_cap: clamp(input.attempt_cap, preset.attempt_cap, 1, 6),
-    daily_budget_usd: Math.max(0, Number(input.daily_budget_usd ?? DEFAULT_CONFIG.daily_budget_usd) || 0),
+    daily_budget_usd: money(input.daily_budget_usd, DEFAULT_CONFIG.daily_budget_usd),
     planner_agent: str(input.planner_agent, DEFAULT_CONFIG.planner_agent),
     worker_agent: str(input.worker_agent, DEFAULT_CONFIG.worker_agent),
     review_required_labels: Array.isArray(input.review_required_labels)
@@ -64,11 +73,31 @@ export function normalizeConfig(raw: unknown): BoardConfig {
   }
 }
 
+/**
+ * Merge an RPC config patch over the current config. Changing the autonomy dial
+ * also moves the soft limits unless the patch sets them explicitly.
+ */
+export function applyConfigPatch(current: BoardConfig, patch: Record<string, unknown>): BoardConfig {
+  const merged: Record<string, unknown> = { ...current, ...patch }
+  if (patch.autonomy === "strict" || patch.autonomy === "autonomous" || patch.autonomy === "balanced") {
+    const preset = autonomyPreset(patch.autonomy)
+    if (!Object.prototype.hasOwnProperty.call(patch, "auto_triage")) merged.auto_triage = preset.auto_triage
+    if (!Object.prototype.hasOwnProperty.call(patch, "max_concurrent")) merged.max_concurrent = preset.max_concurrent
+    if (!Object.prototype.hasOwnProperty.call(patch, "attempt_cap")) merged.attempt_cap = preset.attempt_cap
+  }
+  return normalizeConfig(merged)
+}
+
 export function parseConfig(raw: string): BoardConfig {
   try {
-    return normalizeConfig(YAML.parse(raw))
+    const parsed = YAML.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ...DEFAULT_CONFIG, paused: true }
+    }
+    return normalizeConfig(parsed)
   } catch {
-    return { ...DEFAULT_CONFIG }
+    // A corrupt config must fail closed so a broken kill switch cannot resume the board.
+    return { ...DEFAULT_CONFIG, paused: true }
   }
 }
 

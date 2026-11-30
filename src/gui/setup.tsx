@@ -96,25 +96,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   const currentProject = () => selectedDirectory(ctx)
 
-  const run = async (work: () => Promise<unknown>, success?: string) => {
-    try {
-      const value = await work()
-      if (typeof value === "boolean" && value === false) {
-        ctx.toast.show({ variant: "default", title: ctx.t("toast.triageBusy") })
-        return false
-      }
-      if (success) ctx.toast.show({ variant: "success", title: success })
-      return true
-    } catch (error) {
-      ctx.toast.show({
-        variant: "error",
-        title: ctx.t("toast.error"),
-        description: error instanceof Error ? error.message : String(error),
-      })
-      return false
-    }
-  }
-
   ctx.add(Style, css)
 
   const boardTab: PanelTab = {
@@ -199,7 +180,19 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     run: async () => {
       const directory = currentProject()
       if (!directory) return
-      await run(() => api.triage({ directory }), ctx.t("toast.triage"))
+      try {
+        const result = await api.triage({ directory })
+        ctx.toast.show({
+          variant: result.started ? "success" : "default",
+          title: result.started ? ctx.t("toast.triage") : ctx.t("toast.triageBusy"),
+        })
+      } catch (error) {
+        ctx.toast.show({
+          variant: "error",
+          title: ctx.t("toast.error"),
+          description: error instanceof Error ? error.message : String(error),
+        })
+      }
     },
   }))
 

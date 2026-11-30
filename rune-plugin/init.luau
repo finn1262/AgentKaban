@@ -9,8 +9,28 @@ local ui = require("@opencode/ui")
 local RPC_ID = "openkaban.board"
 local DRAG_GROUP = "openkaban.cards"
 local ALL_PROJECTS = "__all"
+local PROJECTS_ERROR_KEY = "__projects"
 
 type Column = { id: string, title: string, border: string?, fill: string? }
+
+-- Mirrors the "user" transitions in src/core/state.ts. The move RPC does not
+-- accept needs_review or in_progress as destinations, so those are excluded.
+local ALLOWED_MOVES: { [string]: { [string]: boolean } } = {
+    inbox = { ready = true, done = true, cancelled = true },
+    ready = { blocked = true, done = true, cancelled = true },
+    in_progress = { cancelled = true },
+    needs_review = { ready = true, done = true, blocked = true, cancelled = true },
+    blocked = { ready = true, done = true, cancelled = true },
+    done = { ready = true, cancelled = true },
+    cancelled = { ready = true, inbox = true, done = true },
+}
+
+local function canMove(from: string, to: string): boolean
+    if from == to then return true end
+    local moves = ALLOWED_MOVES[from]
+    if moves == nil then return false end
+    return moves[to] == true
+end
 
 local COLUMNS: { Column } = {
     { id = "needs_review", title = "Needs Review", border = "status-warning" },
@@ -19,6 +39,7 @@ local COLUMNS: { Column } = {
     { id = "in_progress", title = "In Progress" },
     { id = "blocked", title = "Blocked", border = "status-danger" },
     { id = "done", title = "Done" },
+    { id = "cancelled", title = "Cancelled" },
 }
 
 local function short(value: string?, max: number): string
@@ -174,15 +195,17 @@ return plugin.defineWindow(function(ctx)
             if #directories == 0 then
                 projects = {}
                 projectsLoaded = true
+                errors[PROJECTS_ERROR_KEY] = nil
                 refreshingProjects = false
                 changed:Fire()
                 return
             end
             local result, err = call(directories[1], "projects", { directories = directories })
             if result then
+                errors[PROJECTS_ERROR_KEY] = nil
                 applyProjects(result)
             else
-                errors[directories[1]] = err
+                errors[PROJECTS_ERROR_KEY] = err or "Could not load the project list."
                 projectsLoaded = true
             end
             refreshingProjects = false
@@ -229,6 +252,18 @@ return plugin.defineWindow(function(ctx)
             if project.exists then return project.directory end
         end
         return ""
+    end
+
+    local function refreshScope()
+        local active = currentScope()
+        if active ~= "" then
+            refresh(active)
+            return
+        end
+        for _, project in projects do
+            if project.exists then refresh(project.directory) end
+        end
+        refreshProjects()
     end
 
     local function scopeBoards(): { any }
@@ -328,7 +363,17 @@ return plugin.defineWindow(function(ctx)
         end
     end
 
+    local function findTask(directory: string, id: string): any
+        local board = boards[directory]
+        if not board or type(board.tasks) ~= "table" then return nil end
+        for _, candidate in board.tasks do
+            if tostring(candidate.id) == id then return candidate end
+        end
+        return nil
+    end
+
     local function moveTask(directory: string, id: string, status: string)
+        if directory == "" or id == "" then return end
         perform("move", { directory = directory, id = id, status = status })
     end
 
@@ -375,7 +420,7 @@ return plugin.defineWindow(function(ctx)
         if not value then return end
         local answer = trim(value)
         if answer == "" then return end
-        local result = perform("answer", { directory = directory, id = task.id, answer = answer })
+        local result = perform("answer", { directory = directory, id = task.id, answer = answer, revision = task.revision })
         if result then Toast:Success("OpenKaban", "Answer sent.") end
     end
 
@@ -464,7 +509,7 @@ return plugin.defineWindow(function(ctx)
                     size = "small",
                     onPress = view:Handler(function() moveTask(directory, task.id, "ready") end),
                 }))
-            elseif task.status == "done" then
+            elseif task.status == "done" or task.status == "cancelled" then
                 table.insert(actions, ui.button({
                     text = "Reopen",
                     size = "small",
@@ -487,7 +532,7 @@ return plugin.defineWindow(function(ctx)
                 radius = 6,
             }, cardChildren)
 
-            if ui.dragItem and task.status ~= "in_progress" then
+            if ui.dragItem then
                 card = ui.dragItem({
                     group = DRAG_GROUP,
                     data = directory .. "\n" .. tostring(task.id),
@@ -518,14 +563,30 @@ return plugin.defineWindow(function(ctx)
             node = ui.dropZone({
                 group = DRAG_GROUP,
                 onDrop = view:Handler(function(event)
-                    if event.data then
-                        local directory, id = string.match(tostring(event.data), "^(.-)\n(.+)$")
-                        if directory and id then
-                            moveTask(directory, id, column.id)
-                        else
-                            moveTask(targetDirectory(), tostring(event.data), column.id)
-                        end
+                    if not event.data then return end
+                    local rawDirectory, rawId = string.match(tostring(event.data), "^(.-)\n(.+)$")
+                    local directory = ""
+                    local id = ""
+                    if rawDirectory and rawDirectory ~= "" and rawId and rawId ~= "" then
+                        directory = rawDirectory
+                        id = rawId
+                    else
+                        directory = targetDirectory()
+                        id = tostring(event.data)
                     end
+                    if directory == "" or id == "" then return end
+                    local cardTask = findTask(directory, id)
+                    if not cardTask then
+                        Toast:Info("OpenKaban", "That task is no longer available.")
+                        return
+                    end
+                    local from = tostring(cardTask.status)
+                    if from == column.id then return end
+                    if not canMove(from, column.id) then
+                        Toast:Info("OpenKaban", "That move is not allowed.")
+                        return
+                    end
+                    moveTask(directory, id, column.id)
                 end),
             }, { node })
         end
@@ -575,9 +636,10 @@ return plugin.defineWindow(function(ctx)
                     value = if active == "" then ALL_PROJECTS else active,
                     options = scopeOptions(),
                     onChange = view:Handler(function(event)
-                        local next = tostring(event.value or ALL_PROJECTS)
-                        scope = if next == ALL_PROJECTS then ALL_PROJECTS else next
+                        local selected = tostring(event.value or ALL_PROJECTS)
+                        scope = if selected == ALL_PROJECTS then ALL_PROJECTS else selected
                         scopeStore:Set(scope)
+                        refreshScope()
                         changed:Fire()
                     end),
                 }),
@@ -593,6 +655,7 @@ return plugin.defineWindow(function(ctx)
             ui.text(tostring(counts.ready) .. " ready", { size = 10, color = "text-weak" }),
             ui.text(tostring(counts.in_progress) .. " running", { size = 10, color = "text-weak" }),
             ui.text(tostring(counts.done) .. " done", { size = 10, color = "text-weak" }),
+            ui.text(tostring(counts.cancelled) .. " cancelled", { size = 10, color = "text-weak" }),
             if paused then ui.text("PAUSED", { size = 10, weight = "semibold", color = "status-danger" }) else ui.text("", { size = 1 }),
         })
 
@@ -640,9 +703,10 @@ return plugin.defineWindow(function(ctx)
             if not projectsLoaded and not refreshingProjects then refreshProjects() end
 
             local active = currentScope()
+            if active ~= "" then ensure(active) end
             local boardsList = scopeBoards()
             local errorKey = if active ~= "" then active else directory
-            local errorText = errors[errorKey]
+            local errorText = errors[errorKey] or errors[PROJECTS_ERROR_KEY]
             local versionParts = { tostring(changed:Version()), tostring(active), tostring(props.width), tostring(#projects) }
             for _, board in boardsList do
                 table.insert(versionParts, tostring(board.revision))
@@ -794,9 +858,12 @@ return plugin.defineWindow(function(ctx)
     })
 
     scopeStore.Changed:Connect(function(value)
-        local next = tostring(value or ALL_PROJECTS)
-        scope = if next == "" or next == ALL_PROJECTS then ALL_PROJECTS else next
+        local selected = tostring(value or ALL_PROJECTS)
+        selected = if selected == "" or selected == ALL_PROJECTS then ALL_PROJECTS else selected
+        if selected == scope then return end
+        scope = selected
         changed:Fire()
+        refreshScope()
     end)
 
     Sessions.RoutedChanged:Connect(function(session)

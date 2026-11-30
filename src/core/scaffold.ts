@@ -1,7 +1,7 @@
-import { mkdir, writeFile } from "node:fs/promises"
+import { mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { DEFAULT_CONFIG, serializeConfig } from "./config"
-import { exists } from "./fsutil"
+import { atomicWriteText, exists } from "./fsutil"
 
 export const boardPaths = (directory: string) => {
   const root = join(directory, ".openkaban")
@@ -44,9 +44,9 @@ export async function scaffold(directory: string): Promise<void> {
     mkdir(paths.invalid, { recursive: true }),
   ])
   if (!(await exists(paths.config))) {
-    await writeFile(paths.config, serializeConfig(DEFAULT_CONFIG), "utf8")
+    await atomicWriteText(paths.config, serializeConfig(DEFAULT_CONFIG))
   }
   if (!(await exists(paths.gitignore))) {
-    await writeFile(paths.gitignore, GITIGNORE, "utf8")
+    await atomicWriteText(paths.gitignore, GITIGNORE)
   }
 }
