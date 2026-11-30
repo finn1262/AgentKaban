@@ -6,6 +6,7 @@ invocation_dir="$(pwd)"
 target="${AGENTKABAN_HOME:-$HOME/.local/share/agentkaban}"
 uninstall=0
 no_build=0
+no_rune=0
 project=""
 
 usage() {
@@ -19,6 +20,7 @@ Options:
   --project <dir>   install into <dir>/opencode.json(c) instead of globally
   --uninstall       remove the AgentKaban plugin entry
   --no-build        skip npm install and npm run build
+  --no-rune         skip installing the native OpenCode (Rune) panel
   -h, --help        show this help
 EOF
 }
@@ -45,6 +47,9 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-build)
       no_build=1
+      ;;
+    --no-rune)
+      no_rune=1
       ;;
     --global)
       project=""
@@ -108,6 +113,9 @@ if [[ "$uninstall" -eq 1 ]]; then
   install_args+=(--uninstall --no-build)
 elif [[ "$no_build" -eq 1 ]]; then
   install_args+=(--no-build)
+fi
+if [[ "$no_rune" -eq 1 ]]; then
+  install_args+=(--no-rune)
 fi
 if [[ -n "$project" ]]; then
   install_args+=(--project "$project")

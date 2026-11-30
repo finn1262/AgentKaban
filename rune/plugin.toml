@@ -1,0 +1,5 @@
+id = "agentkaban"
+name = "AgentKaban"
+version = "1.0.0"
+contract = "1.15"
+description = "Session-scoped delegation board: tasks, questions, results and board controls for the AgentKaban server plugin"

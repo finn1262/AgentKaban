@@ -58,11 +58,22 @@ From the clone, `./install.sh` does the same. It accepts `--uninstall`, `--no-bu
 node scripts/install.mjs                    # global (default)
 node scripts/install.mjs --project .        # project-local opencode.json(c)
 node scripts/install.mjs --no-build         # skip npm install/build checks
+node scripts/install.mjs --no-rune          # skip the native Rune panel
 node scripts/install.mjs --uninstall        # remove the AgentKaban entry
 node scripts/install.mjs --help
 ```
 
 Restart or reload OpenCode Desktop after installing. If OpenCode asks to enable the AgentKaban plugin, accept it.
+
+### OpenCode (Rune)
+
+OpenCode's Electron desktop loads the `./gui-experimental` Solid bundle. OpenCode (Rune) does not load that API yet ([Rune #1633](https://github.com/anomalyco/opencode-rune/issues/1633)), so this repo also ships a native Luau panel under [`rune/`](rune/).
+
+The global installer copies it to `%APPDATA%\rune-opencode\plugins\agentkaban` on Windows (or the Rune data directory on macOS/Linux). A `--project` install only edits that project's config, so run the installer without `--project` once to add the Rune panel. Restart Rune, open **Settings > Extensions > Plugins**, and enable **AgentKaban** once. The panel uses the same `agentkaban.board` server RPC, so it needs the server plugin installed above.
+
+It provides the board and task list, task detail, question answering, retry/cancel, halt/resume, preset switching, the recent event stream, a titlebar summary, `/kaban`, and **Ctrl/Cmd+Shift+K**. The dependency graph and full settings page remain Electron-only for now.
+
+Use `--no-rune` (or `-NoRune` on `install.ps1`) to skip installing the Rune panel.
 
 ## Quick start
 

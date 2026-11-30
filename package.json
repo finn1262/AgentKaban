@@ -9,7 +9,7 @@
     "./rpc": "./src/rpc.ts",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
-  "files": ["src", "dist", "docs", "scripts", "README.md", "LICENSE", "install.ps1", "install.sh"],
+  "files": ["src", "dist", "docs", "scripts", "rune", "README.md", "LICENSE", "install.ps1", "install.sh"],
   "scripts": {
     "build": "vite build",
     "dev": "vite build --watch",

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFile, mkdir, readFile, writeFile, access } from "node:fs/promises"
+import { copyFile, mkdir, readFile, readdir, rm, writeFile, access } from "node:fs/promises"
 import { constants } from "node:fs"
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
@@ -17,6 +17,7 @@ const args = process.argv.slice(2)
 let project
 let uninstall = false
 let noBuild = false
+let noRune = false
 let help = false
 
 for (let index = 0; index < args.length; index += 1) {
@@ -33,6 +34,8 @@ for (let index = 0; index < args.length; index += 1) {
     uninstall = true
   } else if (arg === "--no-build") {
     noBuild = true
+  } else if (arg === "--no-rune") {
+    noRune = true
   } else if (arg === "--global") {
     // Global is the default; accepted for compatibility with older instructions.
   } else if (arg === "--help" || arg === "-h") {
@@ -59,6 +62,7 @@ function usage() {
       "  --project <dir>      install into <dir>/opencode.json(c) instead",
       "  --uninstall          remove the AgentKaban entry",
       "  --no-build           skip npm install and npm run build checks",
+      "  --no-rune            skip installing the native OpenCode (Rune) UI",
       "  -h, --help           show this help",
     ].join("\n"),
   )
@@ -192,13 +196,41 @@ if (changed) {
   await writeFile(configPath, output.endsWith("\n") ? output : output + "\n", "utf8")
 }
 
+const runeSource = join(repoRoot, "rune")
+const runeDataDir =
+  process.platform === "win32"
+    ? join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "rune-opencode")
+    : process.platform === "darwin"
+      ? join(homedir(), "Library", "Application Support", "rune-opencode")
+      : join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "rune-opencode")
+const runeTarget = join(runeDataDir, "plugins", "agentkaban")
+let runeInstalled = false
+
+if (!project && !noRune && (await exists(runeSource))) {
+  if (uninstall) {
+    if (await exists(runeTarget)) {
+      await rm(runeTarget, { recursive: true, force: true })
+      console.log("\nRemoved the AgentKaban Rune UI from " + runeTarget + ".")
+    }
+  } else {
+    await mkdir(runeTarget, { recursive: true })
+    for (const entry of await readdir(runeSource, { withFileTypes: true })) {
+      if (!entry.isFile()) continue
+      if (entry.name !== "plugin.toml" && !entry.name.endsWith(".luau")) continue
+      await copyFile(join(runeSource, entry.name), join(runeTarget, entry.name))
+    }
+    runeInstalled = true
+    console.log("\nInstalled the AgentKaban Rune UI in " + runeTarget + ".")
+  }
+}
+
 if (uninstall) {
   console.log(
     changed
       ? "\nRemoved AgentKaban from " + configPath + "."
       : "\nAgentKaban was not registered in " + configPath + ".",
   )
-  console.log("Restart or reload OpenCode Desktop to finish.")
+  console.log("Restart or reload OpenCode Desktop, and restart Rune, to finish.")
 } else {
   console.log(
     changed
@@ -206,8 +238,15 @@ if (uninstall) {
       : "\nAgentKaban is already registered in " + configPath + ".",
   )
   console.log("Next:")
-  console.log("  1. Restart or reload OpenCode Desktop.")
-  console.log("  2. Open a project session and enable AgentKaban if OpenCode asks.")
-  console.log("  3. Open the AgentKaban panel from the session side panel, titlebar, or command palette.")
-  console.log("  4. Give your lead the prompt in docs/agentkaban/lead-prompt.md, then ask it to delegate.")
+  if (runeInstalled) {
+    console.log("  1. Restart OpenCode Desktop and Rune.")
+    console.log("  2. In Rune, open Settings > Extensions > Plugins and enable AgentKaban (it asks once).")
+    console.log("  3. Open the AgentKaban panel from the session side panel, titlebar, or /kaban.")
+    console.log("  4. Give your lead the prompt in docs/agentkaban/lead-prompt.md, then ask it to delegate.")
+  } else {
+    console.log("  1. Restart or reload OpenCode Desktop.")
+    console.log("  2. Open a project session and enable AgentKaban if OpenCode asks.")
+    console.log("  3. Open the AgentKaban panel from the session side panel, titlebar, or command palette.")
+    console.log("  4. Give your lead the prompt in docs/agentkaban/lead-prompt.md, then ask it to delegate.")
+  }
 }

@@ -2,6 +2,7 @@
 param(
   [switch]$Uninstall,
   [switch]$NoBuild,
+  [switch]$NoRune,
   [string]$Project,
   [Parameter(ValueFromRemainingArguments = $true)]
   [string[]]$Rest
@@ -15,6 +16,8 @@ for ($i = 0; $i -lt $Rest.Count; $i++) {
     $Uninstall = $true
   } elseif ($arg -eq "--no-build") {
     $NoBuild = $true
+  } elseif ($arg -eq "--no-rune") {
+    $NoRune = $true
   } elseif ($arg -eq "--project") {
     $i++
     if ($i -ge $Rest.Count) { throw "--project needs a directory" }
@@ -24,7 +27,7 @@ for ($i = 0; $i -lt $Rest.Count; $i++) {
   } elseif ($arg -eq "--global") {
     $Project = $null
   } elseif ($arg -eq "--help" -or $arg -eq "-h") {
-    Write-Host "Usage: install.ps1 [-Uninstall] [-NoBuild] [-Project <dir>]"
+    Write-Host "Usage: install.ps1 [-Uninstall] [-NoBuild] [-NoRune] [-Project <dir>]"
     exit 0
   } else {
     throw "Unknown option: $arg"
@@ -76,6 +79,7 @@ try {
   $installArgs = @()
   if ($Uninstall) { $installArgs += "--uninstall" }
   if ($NoBuild -or $Uninstall) { $installArgs += "--no-build" }
+  if ($NoRune) { $installArgs += "--no-rune" }
   if ($Project) { $installArgs += @("--project", $Project) }
 
   node scripts/install.mjs @installArgs
