@@ -682,6 +682,7 @@ export function App(props: AppProps) {
             task={task()}
             board={detail()!.board}
             config={detail()!.config}
+            agents={detail()!.agents ?? []}
             locks={selectedLocks()}
             events={taskEvents()}
             readOnlyReason={readOnlyReason()}

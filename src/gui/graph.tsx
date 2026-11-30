@@ -26,6 +26,44 @@ const clipTitle = (title: string): string => {
   return value.length > NODE_TITLE_LIMIT ? value.slice(0, NODE_TITLE_LIMIT - 1).trimEnd() + "…" : value
 }
 
+/** `@agent` label rendered on each node; falls back to the board default. */
+const agentLabel = (node: LayoutNode): string => "@" + (node.agent || node.task.agent || "default")
+
+/** Rounded 0-100 progress percentage, or undefined when unknown. */
+const progressPercent = (node: LayoutNode): number | undefined => {
+  const percent = node.progress?.percent ?? node.task.progress?.percent
+  if (percent === undefined || percent === null || !Number.isFinite(percent)) return undefined
+  return Math.max(0, Math.min(100, Math.round(percent)))
+}
+
+/** Native SVG `<title>` tooltip: id/title, status, agent, full description, full progress summary. */
+const nodeTooltip = (node: LayoutNode): string => {
+  const lines = [node.id + " " + node.title, node.status, agentLabel(node)]
+  const description = node.task.description
+  if (description) lines.push("Description: " + description)
+  const progress = node.progress ?? node.task.progress
+  if (progress?.summary) {
+    const parts = [progress.summary]
+    if (progress.step) parts.push("step: " + progress.step)
+    if (progress.percent !== undefined && progress.percent !== null && Number.isFinite(progress.percent)) {
+      parts.push(Math.round(progress.percent) + "%")
+    }
+    lines.push("Doing now: " + parts.join(" · "))
+  }
+  return lines.join("\n")
+}
+
+/** Third meta line: progress percentage when known, plus attempt count on retries. */
+const thirdLine = (node: LayoutNode): string => {
+  const parts: string[] = []
+  const percent = progressPercent(node)
+  if (percent !== undefined) parts.push(percent + "%")
+  if ((node.task.attempt ?? 0) > 1) parts.push("attempt " + node.task.attempt)
+  return parts.join(" · ")
+}
+
+const hasThirdLine = (node: LayoutNode): boolean => progressPercent(node) !== undefined || (node.task.attempt ?? 0) > 1
+
 const nodeMap = (nodes: readonly LayoutNode[]): Map<string, LayoutNode> =>
   new Map(nodes.map((node) => [node.id, node]))
 
@@ -294,17 +332,17 @@ export function Graph(props: GraphProps) {
                   onClick={() => props.onSelect(node.id)}
                   onKeyDown={(event) => onNodeKeyDown(event, node)}
                 >
-                  <title>{node.id + " " + node.title + ", " + node.status}</title>
+                  <title>{nodeTooltip(node)}</title>
                   <rect width={node.width} height={node.height} rx="8" />
                   <text class="akb-node-title" x="10" y="23">
                     {clipTitle(node.title)}
                   </text>
                   <text class="akb-node-meta" x="10" y="42">
-                    {node.id + " · " + node.status}
+                    {node.id + " · " + node.status + " · " + agentLabel(node)}
                   </text>
-                  <Show when={(node.task.attempt ?? 0) > 1}>
+                  <Show when={hasThirdLine(node)}>
                     <text class="akb-node-meta" x="10" y="56">
-                      {"attempt " + node.task.attempt}
+                      {thirdLine(node)}
                     </text>
                   </Show>
                 </g>

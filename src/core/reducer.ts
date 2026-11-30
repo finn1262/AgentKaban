@@ -119,6 +119,7 @@ export function reduce(previous: Board | undefined, event: KabanEvent): Board {
         // A worker never starts with a stale question or result from a previous attempt.
         next.question = undefined
         next.result = undefined
+        next.progress = undefined
         next.verification = undefined
       }
       if (event.data.to === "waiting_lead") {

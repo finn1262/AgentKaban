@@ -2,7 +2,7 @@
 
 AgentKaban is a **session-scoped delegation board for one lead agent** in OpenCode Desktop. The lead session owns the board. It delegates scoped work to worker sessions, waits for results, answers questions, and keeps control while the monitoring UI shows what is pending, running, waiting on the lead, done, failed, or cancelled.
 
-The product is agent-only. There is no human task composer, no file-per-task store, and no separate orchestration role: the lead creates the plan and submits it in one `kaban_delegate` call. Workers report back through four tools and never invent identity or touch another task.
+The product is agent-only. There is no human task composer, no file-per-task store, and no separate orchestration role: the lead creates the plan and submits it in one `kaban_delegate` call. Workers report back through five tools and never invent identity or touch another task.
 
 > Status: 1.0.0 (AgentKaban revamp). Requires `@opencode/plugin` 2.4.x and OpenCode Desktop. The desktop plugin API is experimental; keep the plugin version pinned to the app.
 
@@ -10,10 +10,11 @@ The product is agent-only. There is no human task composer, no file-per-task sto
 
 A single orchestrator agent is good at planning, but its context fills up with implementation detail. AgentKaban gives it a small, durable coordination surface:
 
-- **One-call DAG.** The lead sends 1–20 tasks in a single `kaban_delegate` call, with aliases, dependencies, file ownership, acceptance checks, budgets, and autonomy.
+- **One-call DAG.** The lead sends 1–20 tasks in a single `kaban_delegate` call, with aliases, a short `description`, dependencies, file ownership, acceptance checks, budgets, and autonomy.
 - **Push, not polling.** `kaban_await` blocks until a task finishes or needs the lead. Completion digests and questions arrive as `<kaban_event>` blocks, piggybacked on tool results or injected when the lead is idle.
 - **Verified completion.** Workers finish with a digest, summary, changes, artifacts, and verification evidence. The engine runs `command`, `file_exists`, and `assert` checks before a task becomes `done`.
 - **Safe concurrency.** Write/read glob locks serialize overlapping work; `worktree` isolation gives risky tasks their own checkout. Leases, budgets, attempt caps, and a halt switch bound the run.
+- **Same model as the lead.** New workers inherit the lead session's current model by default, so the user does not have to configure a second model. A task that sets `model_tier` uses the board's configured tier instead.
 - **Durable state.** Every mutation is an event in an append-only log. Snapshots, recovery, and fail-closed corruption handling keep the board honest across restarts.
 - **A board you can watch.** The monitoring UI shows the DAG, task drawer, verification, lease, event stream, and controls for answer, retry, cancel, halt, resume, and preset.
 
@@ -87,6 +88,8 @@ kaban_delegate({
     {
       "alias": "api",
       "title": "Add cursor pagination to GET /api/files",
+      "description": "Add a stable cursor and next token to GET /api/files; keep first-page shape.",
+      "agent": "general",
       "goal": "Return { items, next } with a stable cursor. Keep the existing response shape for the first page.",
       "context_refs": ["src/api/files.ts", "docs/api/files.md"],
       "accept": [
@@ -155,10 +158,11 @@ kaban_answer({
 
 ### What a worker sees
 
-The lead never sends its own transcript. The engine compiles a stable brief from the task, domain rules, dependency digests, and artifact refs. A worker:
+The lead never sends its own transcript. The engine compiles a stable brief from the task (including its `description` and `goal`), domain rules, dependency digests, and artifact refs. A worker:
 
 - may only act on the task it holds a lease for;
-- calls `kaban_note` for progress or findings;
+- calls `kaban_note` for progress notes or reusable findings;
+- replaces its live "doing now" summary with `kaban_progress` after starting and at meaningful milestones;
 - ends with exactly one of `kaban_done`, `kaban_ask`, or `kaban_block`;
 - must stay inside its `touches` and the project root.
 
@@ -169,9 +173,10 @@ The lead never sends its own transcript. The engine compiles a stable brief from
 | Tool | Purpose |
 | --- | --- |
 | `kaban_delegate` | Create a batch of 1–20 tasks in one DAG. Aliases are unique per batch; `depends_on` may reference an alias or an existing task id. |
-| `kaban_await` | Wait for `any` or `all` tasks, with a timeout. Returns digests, questions, and status changes. |
-| `kaban_status` | Compact board status: counts, running tasks, waiting tasks, budget, critical path. Use after compaction or when re-orienting. |
-| `kaban_get` | Read one task's result, question, verification, log tail, or brief. Paginated with a `more` cursor. |
+| `kaban_agents` | List the project's available agents (id, name, mode, model, description). Call when agent choice matters before delegating; `include_hidden` shows hidden agents. |
+| `kaban_await` | Wait for `any` or `all` tasks, with a timeout. Returns digests, questions, live progress, and status changes. |
+| `kaban_status` | Compact board status: counts, assigned agent, description or live progress, result digest or question, waiting tasks, budget, critical path. Use after compaction or when re-orienting; `kaban_get` for goal. |
+| `kaban_get` | Read one task's result, question, progress, verification, log tail, or brief; always includes description and goal. Paginated with a `more` cursor. |
 | `kaban_answer` | Answer a waiting task and optionally amend its goal, touches, budget, or acceptance checks. Resumes the task. |
 | `kaban_amend` | Change structural fields before or between attempts. Rejected for illegal fields on a running task. |
 | `kaban_message` | Deliver a short message to a running worker. |
@@ -184,11 +189,14 @@ The lead never sends its own transcript. The engine compiles a stable brief from
 | Tool | Purpose |
 | --- | --- |
 | `kaban_note` | Record a note, finding, or error on the worker's own task. Does not change status. |
+| `kaban_progress` | Replace the live "doing now" summary (`summary` <= 80 words; optional `step`, `percent` 0-100). Shown by `kaban_status`, `kaban_await`, the board, and the UI. Does not change status. |
 | `kaban_done` | Submit a result: digest ≤ 60 words, summary ≤ 300 words, changes, artifacts, verification, assumptions, followups. The engine verifies before `done`. |
 | `kaban_ask` | Ask the lead a question with options and an optional recommendation. Moves the task to `waiting_lead`. |
 | `kaban_block` | Report a blocker with a reason and evidence. Moves the task to `waiting_lead`. |
 
 Identity always comes from the calling session, never from a tool argument. A worker cannot complete another worker's task, and a lead cannot call a worker tool. Every mutating call accepts `idempotency_key`; a replay is a no-op.
+
+Each task names its worker `agent` (defaults to the board's `worker_agent`); call `kaban_agents` to list the project's available agents (id, name, mode, model, description) when agent choice matters. Tasks also carry an optional short `description`, distinct from the `goal`, which the board shows alongside the assigned agent and live progress.
 
 ## The seven states
 
@@ -263,7 +271,7 @@ Open the **AgentKaban** panel from the session side panel, the titlebar item, or
 - **Board rail:** one entry per board in the project directory, with counts for running, waiting, done, and failed.
 - **Header:** board id, project, status, preset, concurrency, budget, and halt/resume.
 - **DAG canvas:** lead node, task nodes colored by status, dependency edges, critical path, and lock/worktree badges.
-- **Task drawer:** goal, acceptance checks, result digest and summary, question with options and recommendation, verification evidence, lease, attempt, agent, isolation, changes, artifacts, and log tail.
+- **Task drawer:** assigned agent, description, goal, live progress, acceptance checks, result digest and summary, question with options and recommendation, verification evidence, lease, attempt, isolation, changes, artifacts, and log tail. The board shows the assigned agent, description, goal, and live progress for every task.
 - **Event stream:** live `board.status`, `task.created`, `task.status`, `task.note`, and `budget` events, with immediate events highlighted.
 - **Controls:** answer, retry, cancel, halt, resume, and preset.
 - **Settings:** preset, debounce, concurrency, and board defaults.

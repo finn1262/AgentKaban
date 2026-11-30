@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { KabanManager } from "../src/engine/manager"
 import { createVerifierRunner } from "../src/engine/verifier"
-import type { CommandResult, SessionHost } from "../src/core/ports"
+import type { AgentCatalog, AgentDescriptor, CommandResult, SessionHost } from "../src/core/ports"
 import type { Result } from "../src/core/types"
 
 const LEAD = "lead-session"
@@ -82,7 +82,9 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }).catch(() => undefined)
 })
 
-async function setup(options: { verifier?: () => Promise<CommandResult>; clock?: FakeClock } = {}) {
+async function setup(
+  options: { verifier?: () => Promise<CommandResult>; clock?: FakeClock; agents?: AgentCatalog } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "agentkaban-manager-"))
   roots.push(root)
   const clock = options.clock ?? new FakeClock()
@@ -95,6 +97,7 @@ async function setup(options: { verifier?: () => Promise<CommandResult>; clock?:
     sessions,
     verifier,
     clock,
+    ...(options.agents ? { agents: options.agents } : {}),
   })
   await manager.start()
   return { root, manager, sessions, clock }
@@ -284,6 +287,128 @@ describe("KabanManager", () => {
     await waitFor(() => sessions.prompts.length >= 2)
     expect(sessions.created.length).toBeGreaterThanOrEqual(2)
     expect(sessions.created[1].id).not.toBe(first)
+  })
+
+  it("validates task description on delegate and amend and round-trips it", async () => {
+    const { manager } = await setup()
+
+    await expect(
+      manager.delegate(LEAD, { tasks: [{ title: "D", goal: "g", description: "x".repeat(501), review: "none" }] }),
+    ).rejects.toThrow(/description/)
+    await expect(
+      manager.delegate(LEAD, { tasks: [{ title: "D", goal: "g", description: "   ", review: "none" }] }),
+    ).rejects.toThrow(/description/)
+
+    const delegated = await manager.delegate(LEAD, {
+      tasks: [{ title: "D", goal: "g", description: "  short summary  ", review: "none" }],
+    })
+    expect(delegated.tasks[0].description).toBe("short summary")
+    expect((await manager.boardView(LEAD)).tasks[0].description).toBe("short summary")
+
+    const amended = await manager.amend(LEAD, { task: "T-1", patch: { description: "replacement summary" } })
+    expect(amended.ok).toBe(true)
+    expect((await manager.boardView(LEAD)).tasks[0].description).toBe("replacement summary")
+    await expect(manager.amend(LEAD, { task: "T-1", patch: { description: "y".repeat(501) } })).rejects.toThrow(/description/)
+    await expect(manager.amend(LEAD, { task: "T-1", patch: { description: "" } })).rejects.toThrow(/description/)
+    expect((await manager.boardView(LEAD)).tasks[0].description).toBe("replacement summary")
+  })
+
+  it("validates kaban_progress input, persists the latest progress and exposes it in status, await and get", async () => {
+    const { manager, sessions } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "P", goal: "Work", review: "none" }] })
+    await waitFor(() => sessions.prompts.length === 1)
+    const worker = sessions.created[0].id
+
+    await expect(manager.progress(worker, { summary: "" })).rejects.toThrow(/summary/)
+    await expect(manager.progress(worker, { summary: "   " })).rejects.toThrow(/summary/)
+    await expect(manager.progress(worker, { summary: "ok", percent: -1 })).rejects.toThrow(/percent/)
+    await expect(manager.progress(worker, { summary: "ok", percent: 101 })).rejects.toThrow(/percent/)
+    await expect(manager.progress(worker, { summary: "ok", percent: 12.5 })).rejects.toThrow(/percent/)
+    await expect(manager.progress(worker, { summary: "ok", step: "" })).rejects.toThrow(/step/)
+    const tooLong = Array.from({ length: 81 }, () => "word").join(" ")
+    await expect(manager.progress(worker, { summary: tooLong })).rejects.toThrow(/summary/)
+    expect((await manager.boardView(LEAD)).tasks[0].progress).toBeUndefined()
+
+    const saved = await manager.progress(worker, { summary: " halfway there ", step: " running tests ", percent: 50 })
+    expect(saved.ok).toBe(true)
+    const task = (await manager.boardView(LEAD)).tasks[0]
+    expect(task.progress).toMatchObject({ summary: "halfway there", step: "running tests", percent: 50 })
+    expect(typeof task.progress?.updated_at).toBe("number")
+
+    const status = await manager.status(LEAD, {})
+    expect(status.rows[0].progress).toContain("halfway there")
+    const awaited = await manager.await(LEAD, { wait_for: "any", tasks: ["T-1"], timeout_s: 1 })
+    expect(awaited.items[0].progress).toContain("halfway there")
+    const got = await manager.get(LEAD, { task: "T-1", fields: ["progress"] })
+    expect(got.task.progress?.summary).toBe("halfway there")
+    expect(got.text).toContain("progress")
+
+    // latest update replaces the previous one
+    await manager.progress(worker, { summary: "almost done", percent: 90 })
+    const replaced = (await manager.boardView(LEAD)).tasks[0].progress
+    expect(replaced).toMatchObject({ summary: "almost done", percent: 90 })
+    expect(replaced?.step).toBeUndefined()
+  })
+
+  it("round-trips task description and progress across a restart", async () => {
+    const clock = new FakeClock()
+    const first = await setup({ clock })
+    await first.manager.delegate(LEAD, { tasks: [{ title: "R", goal: "Persist", description: "keep me", review: "none" }] })
+    await waitFor(() => first.sessions.prompts.length === 1)
+    const worker = first.sessions.created[0].id
+    await first.manager.progress(worker, { summary: "persisted progress", step: "saving", percent: 42 })
+    await first.manager.dispose()
+
+    const manager = new KabanManager({
+      directory: first.root,
+      sessions: new FakeSessions(),
+      verifier: createVerifierRunner(),
+      clock,
+    })
+    await manager.start()
+    const board = await manager.boardView(LEAD)
+    expect(board.tasks[0].description).toBe("keep me")
+    expect(board.tasks[0].progress).toMatchObject({ summary: "persisted progress", step: "saving", percent: 42 })
+    await manager.dispose()
+  })
+
+  it("rejects unknown agents when a fake AgentCatalog is supplied", async () => {
+    const catalogAgents: AgentDescriptor[] = [
+      { id: "general", name: "General", mode: "primary", hidden: false },
+      { id: "build", name: "Build", mode: "subagent", hidden: false, description: "Builds things" },
+    ]
+    const agents: AgentCatalog = { list: async () => catalogAgents }
+    const { manager } = await setup({ agents })
+
+    await expect(
+      manager.delegate(LEAD, { tasks: [{ title: "A", goal: "g", agent: "nope", review: "none" }] }),
+    ).rejects.toThrow(/unknown agent "nope"/)
+
+    const delegated = await manager.delegate(LEAD, { tasks: [{ title: "A", goal: "g", agent: "build", review: "none" }] })
+    expect(delegated.tasks[0].agent).toBe("build")
+
+    await expect(manager.amend(LEAD, { task: "T-1", patch: { agent: "ghost" } })).rejects.toThrow(/unknown agent/)
+    // no task was created by the rejected delegation
+    expect((await manager.boardView(LEAD)).tasks).toHaveLength(1)
+  })
+
+  it("includes the agent catalog in boardView.agents", async () => {
+    const catalogAgents: AgentDescriptor[] = [
+      { id: "general", name: "General", mode: "primary", hidden: false },
+      { id: "ghost", name: "Ghost", mode: "subagent", hidden: true },
+    ]
+    const { manager } = await setup({ agents: { list: () => catalogAgents } })
+
+    await manager.delegate(LEAD, { tasks: [{ title: "A", goal: "g", review: "none" }] })
+    const board = await manager.boardView(LEAD)
+    expect(board.agents).toEqual(catalogAgents)
+  })
+
+  it("exposes an empty agents list in boardView when no catalog is configured", async () => {
+    const { manager } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "A", goal: "g", review: "none" }] })
+    const board = await manager.boardView(LEAD)
+    expect(board.agents).toEqual([])
   })
 
   it("recovers an expired running lease as waiting_lead after a restart", async () => {

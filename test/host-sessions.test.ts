@@ -22,7 +22,12 @@ function fakeContext(options: { currentDirectory?: string } = {}) {
     synthetic: vi.fn(async (_input: { sessionID: string; text: string }) => ({})),
     interrupt: vi.fn(async (_input: { sessionID: string; resume: boolean }) => ({})),
     remove: vi.fn(async (_input: { sessionID: string }) => undefined),
-    get: vi.fn(async (input: { sessionID: string }) => ({ id: input.sessionID })),
+    get: vi.fn(
+      async (input: { sessionID: string }): Promise<{
+        id: string
+        model?: { providerID: string; id: string; variant?: string }
+      }> => ({ id: input.sessionID }),
+    ),
   }
   const ctx = {
     session,
@@ -51,6 +56,36 @@ function makeBoard(modelTiers: Board["config"]["model_tiers"]): Board {
     updated_at: 0,
   }
 }
+
+describe("OpenCodeSessionHost.model", () => {
+  it("reads the current session model, including a variant", async () => {
+    const { ctx, session } = fakeContext()
+    session.get.mockResolvedValueOnce({
+      id: "ses_lead",
+      model: { providerID: "opencode", id: "deepseek-v4.1-flash", variant: "fast" },
+    })
+    const host = new OpenCodeSessionHost(ctx)
+
+    await expect(host.model("ses_lead")).resolves.toEqual({
+      providerID: "opencode",
+      id: "deepseek-v4.1-flash",
+      variant: "fast",
+    })
+    expect(session.get).toHaveBeenCalledWith({ sessionID: "ses_lead" })
+  })
+
+  it("returns undefined when the session has no model or the host omits it", async () => {
+    const { ctx, session } = fakeContext()
+    const host = new OpenCodeSessionHost(ctx)
+
+    await expect(host.model("ses_lead")).resolves.toBeUndefined()
+    session.get.mockResolvedValueOnce({
+      id: "ses_lead",
+      model: { id: 42 as unknown as string, providerID: "x" },
+    })
+    await expect(host.model("ses_lead")).resolves.toBeUndefined()
+  })
+})
 
 describe("OpenCodeSessionHost.create", () => {
   it("maps title, agent, parentID and model, and omits location for the current directory", async () => {

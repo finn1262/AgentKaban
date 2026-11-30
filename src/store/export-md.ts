@@ -84,8 +84,26 @@ function priorityLabel(task: Task): string {
   return typeof task.priority === "number" && Number.isFinite(task.priority) ? "P" + task.priority : "P?"
 }
 
+function progressText(task: Task): string {
+  const progress = task.progress
+  if (!progress || !plain(progress.summary)) return ""
+  const percent =
+    typeof progress.percent === "number" && Number.isFinite(progress.percent)
+      ? " (" + Math.round(progress.percent) + "%)"
+      : ""
+  const step = plain(progress.step)
+  return "now: " + plain(progress.summary) + (step ? " · " + step : "") + percent
+}
+
 function leaseOrQuestion(task: Task): string {
-  if (task.status === "running" && task.lease) return "lease until " + iso(task.lease.expires_at)
+  if (task.status === "running") {
+    const progress = progressText(task)
+    if (task.lease) {
+      const lease = "lease until " + iso(task.lease.expires_at)
+      return progress ? progress + "; " + lease : lease
+    }
+    return progress || "-"
+  }
   if (task.status === "waiting_lead") {
     const question = plain(task.question?.text)
     if (question) return question
@@ -196,13 +214,14 @@ export function renderBoardMarkdown(board: Board, events?: readonly KabanEvent[]
     const tasks = groups[status]
     if (!tasks.length) continue
     lines.push("", "## " + STATUS_TITLES[status], "")
-    lines.push("| ID | Title | Priority | Agent | Attempt | Lease/Question |")
-    lines.push("| --- | --- | --- | --- | ---: | --- |")
+    lines.push("| ID | Title | Description | Priority | Agent | Attempt | Now / Lease |")
+    lines.push("| --- | --- | --- | --- | --- | ---: | --- |")
     for (const task of tasks) {
       const attempt = typeof task.attempt === "number" && Number.isFinite(task.attempt) ? task.attempt : 0
       const row = [
         cell(task.id),
         cell(task.title),
+        cell(task.description),
         cell(priorityLabel(task)),
         cell(task.agent),
         String(attempt),
@@ -221,6 +240,8 @@ export function renderBoardMarkdown(board: Board, events?: readonly KabanEvent[]
       const recommended = plain(question?.recommended)
       const reason = plain(task.waiting_reason)
       lines.push("", taskHeading(task))
+      if (plain(task.description)) lines.push("- Description: " + plain(task.description))
+      if (progressText(task)) lines.push("- Progress: " + progressText(task))
       if (questionText) lines.push("- Question: " + questionText)
       if (options.length) lines.push("- Options: " + options.join(", "))
       if (recommended) lines.push("- Recommended: " + recommended)
@@ -233,7 +254,9 @@ export function renderBoardMarkdown(board: Board, events?: readonly KabanEvent[]
     for (const task of groups.done) {
       const result = task.result
       lines.push("", taskHeading(task))
+      if (plain(task.description)) lines.push("- Description: " + plain(task.description))
       lines.push("- Digest: " + plain(result?.digest, "none"))
+      if (plain(result?.summary)) lines.push("- Summary: " + plain(result?.summary))
       lines.push("- Changes: " + (result?.changes?.length ?? 0) + changesText(result?.changes ?? []))
       lines.push("- Verification: " + verificationText(task))
       lines.push("- Assumptions: " + listText(result?.assumptions))

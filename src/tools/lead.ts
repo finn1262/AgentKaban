@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import type { KabanManagerApi } from "../engine/manager-types"
 import type {
+  AgentsInput,
   AmendInput,
   AnswerInput,
   AwaitInput,
@@ -13,6 +14,7 @@ import type {
   StatusInput,
 } from "./schemas"
 import {
+  agentsInput,
   amendInput,
   answerInput,
   awaitInput,
@@ -33,7 +35,8 @@ import type { ToolResponse } from "./response"
  */
 
 const HINTS = {
-  kaban_delegate: "Send 1-20 tasks with title and goal; use aliases and depends_on for the DAG.",
+  kaban_delegate: "Send 1-20 tasks with title, description and goal; use aliases and depends_on for the DAG.",
+  kaban_agents: "Call kaban_agents without hidden agents first; use the returned id or name when delegating.",
   kaban_await: "Use kaban_status to inspect the board instead of polling.",
   kaban_status: "Confirm this session owns an active board, then retry.",
   kaban_get: "Call kaban_status to find a valid task id.",
@@ -124,6 +127,17 @@ export async function registerLeadTools(
       execute: async (input, context) =>
         run("kaban_delegate", context, (sessionID) =>
           manager.delegate(sessionID, input as DelegateInput),
+        ),
+    })
+
+    editor.add({
+      name: "kaban_agents",
+      description:
+        "List the project's available agents with id, name, mode, model and description. Use it before delegating when the choice of sub-agent matters.",
+      input: agentsInput,
+      execute: async (input, context) =>
+        run("kaban_agents", context, (sessionID) =>
+          manager.agents(sessionID, input as AgentsInput),
         ),
     })
 

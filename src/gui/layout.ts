@@ -1,9 +1,15 @@
-import type { Status, Task } from "../core/types"
+import type { Status, Task, TaskProgress } from "../core/types"
 
 /** The subset of a task the layout needs; Task satisfies it. */
 export type LayoutTask = Pick<Task, "id" | "title" | "status" | "priority" | "depends_on" | "created_at"> & {
   readonly lease?: Task["lease"]
   readonly attempt?: number
+  /** Assigned worker agent id; rendered on the node as `@agent`. */
+  readonly agent?: string
+  /** Optional short task description, surfaced in the node tooltip. */
+  readonly description?: string
+  /** Latest live worker progress; rendered as percent and tooltip summary. */
+  readonly progress?: TaskProgress
 }
 
 export interface LayoutOptions {
@@ -32,6 +38,10 @@ export interface LayoutNode {
   readonly y: number
   readonly width: number
   readonly height: number
+  /** Assigned worker agent id; empty when unknown. */
+  readonly agent: string
+  /** Latest live worker progress, when known. */
+  readonly progress?: TaskProgress
   readonly task: LayoutTask
 }
 
@@ -129,6 +139,8 @@ export function computeLayout(
         y: options.padding + row * (options.nodeHeight + options.rowGap),
         width: options.nodeWidth,
         height: options.nodeHeight,
+        agent: task.agent ?? "",
+        progress: task.progress,
         task,
       })
     }

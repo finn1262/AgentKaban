@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import type { KabanManagerApi } from "../engine/manager-types"
-import type { AskInput, BlockInput, DoneInput, NoteInput } from "./schemas"
-import { askInput, blockInput, doneInput, noteInput } from "./schemas"
+import type { AskInput, BlockInput, DoneInput, NoteInput, ProgressInput } from "./schemas"
+import { askInput, blockInput, doneInput, noteInput, progressInput } from "./schemas"
 import { content, errorContent } from "./response"
 import type { ToolResponse } from "./response"
 
@@ -12,6 +12,7 @@ import type { ToolResponse } from "./response"
 
 const HINTS = {
   kaban_note: "kaban_note only applies to the task leased to this session.",
+  kaban_progress: "kaban_progress only applies to the task leased to this session.",
   kaban_done: "Fix the reported issue and call kaban_done again; use kaban_ask or kaban_block if blocked.",
   kaban_ask: "Ask exactly one question and stop; the lead answers with kaban_answer.",
   kaban_block: "Report the blocker and stop; the lead must resolve it before the task resumes.",
@@ -81,6 +82,17 @@ export async function registerWorkerTools(
       execute: async (input, context) =>
         runAction("kaban_note", context, (sessionID) =>
           manager.note(sessionID, input as NoteInput),
+        ),
+    })
+
+    editor.add({
+      name: "kaban_progress",
+      description:
+        "Replace the live progress summary for the task leased to this worker. Call it after starting and at milestones so the lead and board show what is happening now.",
+      input: progressInput,
+      execute: async (input, context) =>
+        runAction("kaban_progress", context, (sessionID) =>
+          manager.progress(sessionID, input as ProgressInput),
         ),
     })
 

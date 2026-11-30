@@ -20,6 +20,7 @@ import type {
 /** The kaban_delegate input shape. The tool schema mirrors this type. */
 export interface DraftTask {
   title: string
+  description?: string
   goal: string
   alias?: string
   context_refs?: string[]
@@ -47,6 +48,9 @@ interface DraftError {
 
 const ALIAS_PATTERN = /^[A-Za-z0-9_-]{1,32}$/
 const TITLE_LIMIT = 80
+const DESCRIPTION_LIMIT = 500
+const STEP_LIMIT = 120
+const PROGRESS_WORD_LIMIT = 80
 const DIGEST_WORD_LIMIT = 60
 const SUMMARY_WORD_LIMIT = 300
 const DEFAULT_PRIORITY: Priority = 2
@@ -59,6 +63,7 @@ const BUDGET_KEYS = ["max_turns", "max_tokens", "max_minutes"] as const
 /** Fields the lead may change through kaban_amend. Everything else is read-only. */
 const AMENDABLE_FIELDS = [
   "title",
+  "description",
   "goal",
   "context_refs",
   "accept",
@@ -277,6 +282,10 @@ function materializeTask(
     id,
     alias: alias || undefined,
     title: typeof draft.title === "string" ? draft.title.trim() : "",
+    description:
+      typeof draft.description === "string" && draft.description.trim()
+        ? draft.description.trim()
+        : undefined,
     goal: typeof draft.goal === "string" ? draft.goal.trim() : "",
     context_refs: stringList(draft.context_refs),
     accept: Array.isArray(draft.accept)
@@ -450,6 +459,17 @@ export function validateDrafts(
         "title",
         "title is " + draft.title.trim().length + " characters; cap is " + TITLE_LIMIT,
       )
+    }
+
+    if (draft.description !== undefined) {
+      if (typeof draft.description !== "string" || !draft.description.trim()) {
+        failAt("description", "must be a non-empty string when provided")
+      } else if (draft.description.trim().length > DESCRIPTION_LIMIT) {
+        failAt(
+          "description",
+          "description is " + draft.description.trim().length + " characters; cap is " + DESCRIPTION_LIMIT,
+        )
+      }
     }
 
     if (typeof draft.goal !== "string" || !draft.goal.trim()) {
@@ -819,6 +839,46 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
   return { ok: errors.length === 0, errors }
 }
 
+/** Validate a live progress update from a worker. */
+export function validateProgress(input: {
+  summary?: unknown
+  step?: unknown
+  percent?: unknown
+}): { ok: boolean; errors: string[] } {
+  const errors: string[] = []
+  const fail: FieldFail = (field, message) => errors.push(field + ": " + message)
+
+  if (typeof input.summary !== "string" || !input.summary.trim()) {
+    fail("summary", "is required and must not be empty")
+  } else {
+    const words = wordCount(input.summary)
+    if (words > PROGRESS_WORD_LIMIT) {
+      fail("summary", "is " + words + " words; cap is " + PROGRESS_WORD_LIMIT + " words")
+    }
+  }
+
+  if (input.step !== undefined) {
+    if (typeof input.step !== "string" || !input.step.trim()) {
+      fail("step", "must be a non-empty string when provided")
+    } else if (input.step.trim().length > STEP_LIMIT) {
+      fail("step", "is " + input.step.trim().length + " characters; cap is " + STEP_LIMIT)
+    }
+  }
+
+  if (input.percent !== undefined) {
+    if (
+      typeof input.percent !== "number" ||
+      !Number.isInteger(input.percent) ||
+      input.percent < 0 ||
+      input.percent > 100
+    ) {
+      fail("percent", "must be a number from 0 to 100")
+    }
+  }
+
+  return { ok: errors.length === 0, errors }
+}
+
 /**
  * Validate a task patch before kaban_amend appends it. Structural fields cannot change
  * while a worker is running; everything must stay inside the project root.
@@ -862,6 +922,17 @@ export function validateAmend(
       fail("title", "is required")
     } else if (title.trim().length > TITLE_LIMIT) {
       fail("title", "is " + title.trim().length + " characters; cap is " + TITLE_LIMIT)
+    }
+  }
+
+  if (has("description")) {
+    if (typeof patch.description !== "string" || !patch.description.trim()) {
+      fail("description", "is required and must not be empty")
+    } else if (patch.description.trim().length > DESCRIPTION_LIMIT) {
+      fail(
+        "description",
+        "is " + patch.description.trim().length + " characters; cap is " + DESCRIPTION_LIMIT,
+      )
     }
   }
 

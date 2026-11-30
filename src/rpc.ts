@@ -30,6 +30,7 @@ const taskSchema: Json = object(
     id: string,
     alias: string,
     title: string,
+    description: string,
     goal: string,
     status,
     priority: number,
@@ -46,6 +47,7 @@ const taskSchema: Json = object(
     budget: anyObject,
     review: anyObject,
     result: anyObject,
+    progress: anyObject,
     question: anyObject,
     lease: anyObject,
     verification: anyObject,
@@ -103,16 +105,30 @@ const lockSchema: Json = object(
   true,
 )
 
+const agentSchema: Json = object(
+  {
+    id: string,
+    name: string,
+    description: string,
+    mode: string,
+    hidden: boolean,
+    model: anyObject,
+  },
+  ["id", "name", "mode", "hidden"],
+  true,
+)
+
 const boardDetailSchema: Json = object(
   {
     board: summarySchema,
     config: anyObject,
+    agents: array(agentSchema),
     tasks: array(taskSchema),
     events: array(eventSchema),
     locks: array(lockSchema),
     critical_path: strings,
   },
-  ["board", "config", "tasks", "events", "locks", "critical_path"],
+  ["board", "config", "agents", "tasks", "events", "locks", "critical_path"],
   true,
 )
 
@@ -194,9 +210,19 @@ export interface LockView {
   isolation: string
 }
 
+export interface AgentView {
+  id: string
+  name: string
+  description?: string
+  mode: string
+  hidden: boolean
+  model?: { providerID: string; id: string; variant?: string }
+}
+
 export interface BoardDetailView {
   board: BoardSummaryView
   config: BoardConfig
+  agents: AgentView[]
   tasks: Task[]
   events: EventView[]
   locks: LockView[]

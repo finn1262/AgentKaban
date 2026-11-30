@@ -195,6 +195,7 @@ export function validateDrafts(board: Board, drafts: DraftTask[], now: number): 
 }
 export function validateResult(task: Task, result: Result): { ok: boolean; errors: string[] }
 export function validateAmend(task: Task, patch: Record<string, unknown>): { ok: boolean; errors: string[] }
+export function validateProgress(input: { summary: string; step?: string; percent?: number }): { ok: boolean; errors: string[] }
 ```
 
 - Validate aliases unique, cycles, deps exist, path confinement, touches, budgets,
@@ -280,17 +281,79 @@ export function createWorktreeHost(ctx: Plugin.Context): WorktreeHost
 ### Tools
 
 `src/tools/schemas.ts` exports JSON Schema objects named:
-`delegateInput`, `awaitInput`, `statusInput`, `getInput`, `answerInput`,
+`delegateInput`, `agentsInput`, `awaitInput`, `statusInput`, `getInput`, `answerInput`,
 `amendInput`, `messageInput`, `retryInput`, `cancelInput`, `haltInput`,
-`noteInput`, `doneInput`, `askInput`, `blockInput`.
-Also export the TypeScript input types.
+`noteInput`, `progressInput`, `doneInput`, `askInput`, `blockInput`.
+Also export the TypeScript input types. `TOOL_NAMES` lists all 16 tool names
+(`LEAD_TOOL_NAMES` 11 + `WORKER_TOOL_NAMES` 5).
 
 `src/tools/lead.ts` exports `registerLeadTools(ctx, manager)` and registers
-`kaban_delegate, kaban_await, kaban_status, kaban_get, kaban_answer, kaban_amend,
+`kaban_delegate, kaban_agents, kaban_await, kaban_status, kaban_get, kaban_answer, kaban_amend,
 kaban_message, kaban_retry, kaban_cancel, kaban_halt`.
 
 `src/tools/worker.ts` exports `registerWorkerTools(ctx, manager)` and registers
-`kaban_note, kaban_done, kaban_ask, kaban_block`.
+`kaban_note, kaban_progress, kaban_done, kaban_ask, kaban_block`.
+
+16 tools total: 11 lead + 5 worker.
+
+- `kaban_agents` input `agentsInput` = `{ include_hidden?: boolean }`.
+- `kaban_progress` input `progressInput` = `{ summary, step?, percent?, idempotency_key? }`.
+- `kaban_delegate` tasks accept optional `description`.
+- `kaban_amend` patch accepts optional `description`.
+- `kaban_get` `fields` enum includes `progress`.
+
+`kaban_get` always includes the task `description` and `goal` text; `progress` is also
+returned when present. With `fields` omitted it returns a compact row. `fields` accepts
+`result`, `question`, `progress`, `log_tail`, `verification`, `brief`.
+
+### Task fields
+
+Defined in `src/core/types.ts`. Tasks are plain serializable JSON in the event log.
+
+- `description?: string` — optional lead-facing summary of the task, distinct from `goal`.
+  Set at `kaban_delegate`, changeable with `kaban_amend`. Shown on the board.
+- `progress?: TaskProgress` — latest live update from the worker; replaced, not appended;
+  cleared when a new attempt starts. Surfaced by `kaban_status`, `kaban_await`, `kaban_get`,
+  `boardView`, and the UI. `TaskProgress` = `{ summary: string; step?: string; percent?: number; updated_at: number }`.
+  `summary` is <= 80 words; `step` is a short phase or next step; `percent` is 0-100.
+  Workers set it with `kaban_progress`; it does not change task status. The progress
+  schema caps `summary` at 600 chars and `step` at 120 chars.
+
+### Worker model inheritance
+
+- `SessionHost` has an optional `model(sessionID): Promise<ModelRef | undefined>` method that reads the host's current session model.
+- On dispatch, a task that sets `model_tier` uses `board.config.model_tiers[tier]` exactly; if that tier is unset the host/agent default applies.
+- A task without `model_tier` inherits the lead session's current model via `SessionHost.model(board.id)`. If the host cannot report a model, dispatch falls back to the agent default.
+- This makes the whole board run on the model the user chose for the lead without extra configuration; the value is resolved at each dispatch, so a lead model switch affects subsequent workers.
+
+### Agent catalog
+
+Narrow host port in `src/core/ports.ts`:
+
+```ts
+export interface AgentDescriptor {
+  id: string
+  name: string
+  description?: string
+  mode: string
+  hidden: boolean
+  model?: ModelRef
+}
+
+export interface AgentCatalog {
+  list(directory?: string): Promise<AgentDescriptor[]> | AgentDescriptor[]
+}
+```
+
+- The manager takes optional `agents?: AgentCatalog`. A missing or failing catalog yields `[]`.
+- When a catalog is present, an explicit task `agent` is validated and resolved to a canonical
+  id (match id, name, then case-insensitive id/name); unknown agents are rejected. The board
+  default (`config.worker_agent`) is left to the host. Same for `kaban_amend.agent`.
+- `kaban_agents` returns the catalog (hidden omitted unless `include_hidden`), sorted, with
+  per-agent task counts and which is the board default; `ctx.agent.list` feeds it.
+- RPC `boardView` exposes `agents: AgentView[]` (`boardView.agents`, `src/rpc.ts` `agentSchema`:
+  `id`, `name`, `description?`, `mode`, `hidden`, `model?`; `agentkaban.board` `board` output
+  `agents`). Board rows show the assigned `agent` (+ `agent_name` when known).
 
 Tool rules:
 - Identity from `context.sessionID`; reject mismatches with a structured error string.
@@ -305,10 +368,10 @@ Tool rules:
 ### Manager (integration, lead-owned)
 
 `src/engine/manager.ts` exports `KabanManager` with the methods used by tools and RPC:
-`identity, ensureBoard, delegate, await, status, get, answer, amend, message, retry,
-cancel, halt, note, done, ask, block, listBoards, boardView, taskView, events,
+`identity, start, dispose, delegate, agents, await, status, get, answer, amend, message, retry,
+cancel, halt, note, progress, done, ask, block, boards, boardView, taskView, events,
 rpcAnswer, rpcRetry, rpcCancel, rpcHalt, rpcResume, rpcSetPreset, summary,
-sessionIdle, leadIdle, compactionDigest, start, dispose`.
+sessionIdle, leadIdle, compactionDigest, onChanged`.
 No other module should implement orchestration.
 
 ### Plugin entry

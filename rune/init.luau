@@ -83,6 +83,13 @@ return plugin.defineWindow(function(ctx)
         return {}
     end
 
+    local function agents(): { any }
+        if type(state.detail) == "table" and type(state.detail.agents) == "table" then
+            return state.detail.agents
+        end
+        return {}
+    end
+
     local function selectedBoard(): any?
         return findBoard(state.boards, state.boardID)
     end
@@ -310,6 +317,7 @@ return plugin.defineWindow(function(ctx)
         boardID = function() return state.boardID end,
         tasks = tasks,
         events = events,
+        agents = agents,
         selectedBoard = selectedBoard,
         selectedTask = selectedTask,
         selectedTaskID = function() return state.selectedTask end,

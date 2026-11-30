@@ -5,6 +5,7 @@ import {
   buildTask,
   validateAmend,
   validateDrafts,
+  validateProgress,
   validateResult,
   type DraftTask,
 } from "../src/engine/policy"
@@ -260,6 +261,28 @@ describe("policy drafts", () => {
     )
   })
 
+  it("carries a short description and caps it at 500 characters", () => {
+    const board = makeBoard()
+    const ok = validateDrafts(
+      board,
+      [{ ...draft("Described"), description: "  Implement the parser slice.  " }],
+      1,
+    )
+    expect(ok.ok).toBe(true)
+    expect(ok.tasks?.[0].description).toBe("Implement the parser slice.")
+
+    const tooLong = validateDrafts(
+      makeBoard(),
+      [{ ...draft("Described"), description: "x".repeat(501) }],
+      1,
+    )
+    expect(tooLong.ok).toBe(false)
+    expect(tooLong.errors.some((error) => error.field === "description")).toBe(true)
+
+    const blank = validateDrafts(makeBoard(), [{ ...draft("Described"), description: "  " }], 1)
+    expect(blank.ok).toBe(false)
+  })
+
   it("caps titles at 80 characters", () => {
     const tooLong = validateDrafts(makeBoard(), [draft("x".repeat(81))], 1)
     expect(tooLong.ok).toBe(false)
@@ -343,6 +366,34 @@ describe("policy drafts", () => {
     )
     expect(parentCycle.ok).toBe(false)
     expect(parentCycle.errors.some((error) => /parent_task cycle/.test(error.message))).toBe(true)
+  })
+})
+
+describe("policy progress", () => {
+  it("accepts a short summary with an optional step and percent", () => {
+    expect(
+      validateProgress({ summary: "Writing the parser", step: "running tests", percent: 45 }),
+    ).toEqual({ ok: true, errors: [] })
+  })
+
+  it("rejects long summaries, long steps and out-of-range percentages", () => {
+    const long = validateProgress({ summary: words(81) })
+    expect(long.ok).toBe(false)
+    expect(long.errors.some((error) => /summary/.test(error))).toBe(true)
+
+    const step = validateProgress({ summary: "Working", step: "x".repeat(121) })
+    expect(step.ok).toBe(false)
+    expect(step.errors.some((error) => /step/.test(error))).toBe(true)
+
+    for (const percent of [-1, 101, 4.5]) {
+      const result = validateProgress({ summary: "Working", percent })
+      expect(result.ok, String(percent)).toBe(false)
+    }
+  })
+
+  it("requires a non-empty summary", () => {
+    expect(validateProgress({}).ok).toBe(false)
+    expect(validateProgress({ summary: "  " }).ok).toBe(false)
   })
 })
 
@@ -433,6 +484,13 @@ describe("policy amendments", () => {
 
     const title = validateAmend(task, { title: "x".repeat(81) }, board)
     expect(title.ok).toBe(false)
+
+    const description = validateAmend(task, { description: "x".repeat(501) }, board)
+    expect(description.ok).toBe(false)
+    expect(description.errors.some((error) => /description/.test(error))).toBe(true)
+
+    const blankDescription = validateAmend(task, { description: "  " }, board)
+    expect(blankDescription.ok).toBe(false)
   })
 
   it("validates amend cycles, paths, globs, and dependency existence", () => {

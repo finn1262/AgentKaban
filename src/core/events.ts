@@ -120,6 +120,11 @@ export function describeEvent(event: KabanEvent): string {
     case "task.created":
       return "created " + event.data.task.id + " " + event.data.task.title
     case "task.patch": {
+      const progress = event.data.patch.progress
+      if (progress) {
+        const percent = typeof progress.percent === "number" ? " (" + progress.percent + "%)" : ""
+        return "progress: " + progress.summary.replace(/\s+/g, " ").trim() + percent
+      }
       const keys = Object.keys(event.data.patch)
       return keys.length ? "updated " + keys.join(", ") : "updated"
     }

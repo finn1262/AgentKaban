@@ -127,13 +127,14 @@ describe("renderBoardMarkdown", () => {
     }
     expect(headings.every((index) => index >= 0)).toBe(true)
     expect(md.indexOf("| T-2 |")).toBeLessThan(md.indexOf("| T-10 |"))
-    expect(md).toContain("| T-4 | Four | P2 | explore | 2 | lease until 2026-01-01T00:10:00.000Z |")
-    expect(md).toContain("| T-5 | Five | P2 | build | 0 | blocked |")
+    expect(md).toContain("| T-4 | Four | - | P2 | explore | 2 | lease until 2026-01-01T00:10:00.000Z |")
+    expect(md).toContain("| T-5 | Five | - | P2 | build | 0 | blocked |")
     expect(md).toContain("| pending | 2 |")
     expect(md).toContain("| **Total** | 8 |")
 
     expect(md).toContain("## Results")
     expect(md).toContain("- Digest: Did the thing")
+    expect(md).toContain("- Summary: A longer summary")
     expect(md).toContain("- Changes: 2 (mod src/a.ts, add test/a.test.ts)")
     expect(md).toContain("- Verification: 1/2 passed; failed: file exists src/a.ts")
     expect(md).toContain("- Assumptions: Node 22; no network")
@@ -162,10 +163,38 @@ describe("renderBoardMarkdown", () => {
     )
 
     const row = markdownLines(md).find((line) => line.startsWith("| T-1 |"))
-    expect(row).toBe("| T-1 | Fix a \\| b \\\\ c next | P0 | build | 0 | - |")
+    expect(row).toBe("| T-1 | Fix a \\| b \\\\ c next | - | P0 | build | 0 | - |")
     expect(markdownLines(md).filter((line) => line.startsWith("| T-1 |"))).toHaveLength(1)
     expect(row).not.toContain("\n")
     expect(md).not.toContain("Fix a | b")
+  })
+
+  it("renders task descriptions and live progress in the table and detail sections", () => {
+    const md = renderBoardMarkdown(
+      makeBoard([
+        makeTask("T-1", "Build the thing", {
+          status: "running",
+          description: "Implement the parser slice.",
+          progress: { summary: "Writing the parser", step: "running tests", percent: 45, updated_at: BASE },
+          lease: { session: "ses_worker", expires_at: BASE + 600_000, renewed_at: BASE, nudges: 0 },
+        }),
+        makeTask("T-2", "Waiting for review", {
+          status: "waiting_lead",
+          waiting_reason: "blocked",
+          description: "Review the schema change.",
+          progress: { summary: "Schema drafted", percent: 80, updated_at: BASE },
+        }),
+      ]),
+    )
+
+    expect(md).toContain(
+      "| T-1 | Build the thing | Implement the parser slice. | P2 | build | 0 | now: Writing the parser · running tests (45%); lease until 2026-01-01T00:10:00.000Z |",
+    )
+    expect(md).toContain(
+      "| T-2 | Waiting for review | Review the schema change. | P2 | build | 0 | blocked |",
+    )
+    expect(md).toContain("- Description: Review the schema change.")
+    expect(md).toContain("- Progress: now: Schema drafted (80%)")
   })
 
   it("is byte-identical across repeats and task insertion orders", () => {
@@ -206,7 +235,7 @@ describe("renderBoardMarkdown", () => {
     expect(md).toContain("- Reason: asked")
     expect(md).toContain("### T-4 Blocked thing")
     expect(md).toContain("- Reason: blocked")
-    expect(md).toContain("| T-3 | Choose database | P2 | build | 0 | Which database? |")
+    expect(md).toContain("| T-3 | Choose database | - | P2 | build | 0 | Which database? |")
     expect(md).not.toContain("Recommended: undefined")
   })
 
@@ -288,6 +317,14 @@ describe("renderBoardMarkdown", () => {
         type: "task.note",
         data: { text: "line one\nline two | pipe", kind: "note" },
       },
+      {
+        seq: 5,
+        at: BASE + 4000,
+        actor: "worker",
+        task: "T-1",
+        type: "task.patch",
+        data: { patch: { progress: { summary: "Writing parser", percent: 45, updated_at: BASE } } },
+      },
     ]
     const md = renderBoardMarkdown(board, events)
 
@@ -295,6 +332,7 @@ describe("renderBoardMarkdown", () => {
     expect(md).toContain("· #2 · lead · T-1 · created T-1 One")
     expect(md).toContain("· #3 · engine · T-1 · pending -> ready")
     expect(md).toContain("· #4 · worker · T-1 · note: line one line two | pipe")
+    expect(md).toContain("· #5 · worker · T-1 · progress: Writing parser (45%)")
     expect(md).not.toContain("line one\nline two")
   })
 

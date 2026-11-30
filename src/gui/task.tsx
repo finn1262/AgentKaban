@@ -2,7 +2,7 @@ import { For, Show, createSignal, onCleanup, onMount } from "solid-js"
 import { usePlugin } from "@opencode/plugin/gui"
 import type { definition } from "./definition"
 import type { BoardConfig, Task } from "../core/types"
-import type { BoardSummaryView, EventView, LockView } from "../rpc"
+import type { AgentView, BoardSummaryView, EventView, LockView } from "../rpc"
 import {
   formatClock,
   formatCost,
@@ -17,6 +17,8 @@ export interface TaskDrawerProps {
   readonly task: Task
   readonly board: BoardSummaryView
   readonly config: BoardConfig
+  /** Agent catalog from `BoardDetailView.agents`; used to show the assigned agent's details. */
+  readonly agents: readonly AgentView[]
   readonly locks: readonly LockView[]
   readonly events: readonly EventView[]
   readonly readOnlyReason?: string
@@ -34,6 +36,19 @@ const priorityLabel = (priority: number): string => "P" + priority
 const terminal = (status: Task["status"]): boolean =>
   status === "done" || status === "failed" || status === "cancelled"
 
+/** `providerID/id` plus `:variant` for a catalog agent's model, or "" when unset. */
+const agentModelLabel = (agent: AgentView): string => {
+  const model = agent.model
+  if (!model) return ""
+  return model.providerID + "/" + model.id + (model.variant ? ":" + model.variant : "")
+}
+
+/** Rounded 0-100 percent, or undefined when not known. */
+const progressPercentLabel = (percent: number | undefined): string | undefined => {
+  if (percent === undefined || percent === null || !Number.isFinite(percent)) return undefined
+  return Math.max(0, Math.min(100, Math.round(percent))) + "%"
+}
+
 export function TaskDrawer(props: TaskDrawerProps) {
   const ctx = usePlugin<typeof definition>()
   const [draft, setDraft] = createSignal("")
@@ -41,6 +56,9 @@ export function TaskDrawer(props: TaskDrawerProps) {
   let drawer: HTMLElement | undefined
   let closeButton: HTMLButtonElement | undefined
   let textarea: HTMLTextAreaElement | undefined
+
+  /** Catalog entry for the assigned agent id, when the host reports one. */
+  const assignedAgent = () => (props.agents ?? []).find((agent) => agent.id === props.task.agent)
 
   const question = () => props.task.question
   const options = () => {
@@ -171,6 +189,35 @@ export function TaskDrawer(props: TaskDrawerProps) {
           </div>
         </Show>
 
+        <Show when={props.task.progress}>
+          {(progress) => (
+            <section class="akb-result" aria-label={ctx.t("board.progress")}>
+              <div class="akb-label">{ctx.t("board.progress")}</div>
+              <p class="akb-digest">{progress().summary}</p>
+              <Show when={progress().step}>
+                {(step) => (
+                  <div class="akb-value">
+                    <span class="akb-label">Step</span> {step()}
+                  </div>
+                )}
+              </Show>
+              <Show when={progressPercentLabel(progress().percent)}>
+                {(percent) => (
+                  <div class="akb-value">
+                    <span class="akb-label">Percent</span> {percent()}
+                  </div>
+                )}
+              </Show>
+              <div class="akb-value">
+                <time datetime={new Date(progress().updated_at).toISOString()}>
+                  {"updated " + formatRelative(progress().updated_at, Date.now())}
+                </time>
+                {" · " + formatClock(progress().updated_at)}
+              </div>
+            </section>
+          )}
+        </Show>
+
         <div class="akb-field">
           <div class="akb-label">Status</div>
           <div class="akb-value">
@@ -185,7 +232,23 @@ export function TaskDrawer(props: TaskDrawerProps) {
 
         <div class="akb-field">
           <div class="akb-label">{ctx.t("board.agent")}</div>
-          <div class="akb-value">{props.task.agent || "default"}</div>
+          <div class="akb-value">
+            <code>{props.task.agent || "default"}</code>
+            <Show when={assignedAgent()}>
+              {(agent) => (
+                <>
+                  <span>{" · " + agent().name}</span>
+                  <span>{" · " + agent().mode}</span>
+                  <Show when={agentModelLabel(agent())}>
+                    {(model) => <span>{" · " + model()}</span>}
+                  </Show>
+                  <Show when={agent().description}>
+                    {(description) => <div class="akb-value">{description()}</div>}
+                  </Show>
+                </>
+              )}
+            </Show>
+          </div>
         </div>
 
         <div class="akb-field">
@@ -266,6 +329,13 @@ export function TaskDrawer(props: TaskDrawerProps) {
           <div class="akb-label">Updated</div>
           <div class="akb-value">{formatRelative(props.task.updated_at, Date.now())}</div>
         </div>
+
+        <Show when={props.task.description}>
+          <div class="akb-field">
+            <div class="akb-label">{ctx.t("board.description")}</div>
+            <div class="akb-value">{props.task.description}</div>
+          </div>
+        </Show>
 
         <Show when={props.task.goal}>
           <div class="akb-field">

@@ -67,6 +67,113 @@ local function shortID(id: any): string
     return string.sub(value, 1, 8)
 end
 
+-- The board RPC payload (BoardDetailView) carries an agents array; tasks only
+-- carry the assigned agent id. Resolve display name / metadata from agents,
+-- falling back to the raw task.agent value.
+local function findAgent(agents: { any }, agentID: any): any?
+    if type(agentID) ~= "string" or agentID == "" then return nil end
+    for _, agent in ipairs(agents) do
+        if type(agent) == "table" and agent.id == agentID then return agent end
+    end
+    return nil
+end
+
+local function agentName(agents: { any }, agentID: any, fallback: string?): string
+    local agent = findAgent(agents, agentID)
+    if agent ~= nil and type(agent.name) == "string" and agent.name ~= "" then return agent.name end
+    if type(agentID) == "string" and agentID ~= "" then return agentID end
+    return fallback or "worker"
+end
+
+local function boardAgents(env: any): { any }
+    local agents = {}
+    if type(env.agents) == "function" then
+        local ok, list = pcall(env.agents)
+        if ok and type(list) == "table" then
+            for _, agent in ipairs(list) do
+                if type(agent) == "table" then table.insert(agents, agent) end
+            end
+        end
+    end
+    local board = if type(env.selectedBoard) == "function" then env.selectedBoard() else nil
+    if type(board) == "table" and type(board.agents) == "table" then
+        for _, agent in ipairs(board.agents) do
+            if type(agent) == "table" then
+                local seen = false
+                for _, existing in ipairs(agents) do
+                    if existing.id == agent.id then
+                        seen = true
+                        break
+                    end
+                end
+                if not seen then table.insert(agents, agent) end
+            end
+        end
+    end
+    return agents
+end
+
+-- Live progress (Task.progress): summary is always present; step, percent and
+-- updated_at are optional.
+local function taskProgress(task: any): any?
+    local progress = task.progress
+    if type(progress) ~= "table" then return nil end
+    return progress
+end
+
+local function shortText(value: any, maxLen: number): string
+    local s = tostring(value or "")
+    s = string.gsub(s, "%s+", " ")
+    if #s > maxLen then return string.sub(s, 1, maxLen - 1) .. "…" end
+    return s
+end
+
+local function clampPercent(value: any): number?
+    local n = tonumber(value)
+    if n == nil then return nil end
+    if n ~= n then return nil end -- NaN
+    if n < 0 then n = 0 end
+    if n > 100 then n = 100 end
+    return math.floor(n + 0.5)
+end
+
+-- TaskProgress.updated_at is epoch milliseconds (accept seconds defensively).
+local function formatTime(value: any): string
+    local n = tonumber(value)
+    if n == nil then return tostring(value or "") end
+    local seconds = n
+    if math.abs(seconds) > 100000000000 then seconds = seconds / 1000 end
+    local ok, out = pcall(function()
+        return os.date("!%Y-%m-%d %H:%M:%S UTC", math.floor(seconds))
+    end)
+    if ok and type(out) == "string" and out ~= "" then return out end
+    return tostring(value)
+end
+
+local function modelLabel(model: any): string
+    if type(model) ~= "table" then return "" end
+    local provider = tostring(model.providerID or model.provider or "")
+    local id = tostring(model.id or model.model or "")
+    local variant = tostring(model.variant or "")
+    local base = ""
+    if provider ~= "" and id ~= "" then
+        base = provider .. "/" .. id
+    elseif id ~= "" then
+        base = id
+    elseif provider ~= "" then
+        base = provider
+    end
+    if variant ~= "" then base = base .. " · " .. variant end
+    return base
+end
+
+local function infoRow(label: string, value: string): UiNode
+    return ui.row({ w = "full", gap = 6, align = "start" }, {
+        ui.text(label, { size = 11, color = "text-weaker", noWrap = true, w = 76 }),
+        ui.text(value, { size = 12, color = "text-weak", wrap = true, grow = 1, shrink = true, minW = 0, selectable = true }),
+    })
+end
+
 local function boardName(board: any): string
     if type(board) ~= "table" then return "Board" end
     if type(board.project) == "string" and board.project ~= "" then
@@ -212,7 +319,7 @@ local function taskRow(env: any, v: View, task: any): UiNode
     end
 
     local meta = {
-        text(task.agent or "worker", { size = 12, color = "text-weak" }),
+        text(agentName(boardAgents(env), task.agent, "worker"), { size = 12, color = "text-weak" }),
     }
     if task.waiting_reason then
         table.insert(meta, text("· " .. tostring(task.waiting_reason), { size = 12, color = "status-warning" }))
@@ -225,6 +332,35 @@ local function taskRow(env: any, v: View, task: any): UiNode
             shrink = true,
             minW = 0,
         }))
+    end
+
+    local children = {
+        ui.row({ w = "full", align = "center", gap = 8 }, top),
+        ui.row({ w = "full", align = "center", gap = 8 }, meta),
+    }
+
+    -- Short live progress summary (task.progress) when the worker reports one.
+    local progress = taskProgress(task)
+    if progress ~= nil then
+        local summary = shortText(progress.summary, 90)
+        if summary ~= "" then
+            local line = { text("· " .. summary, {
+                size = 12,
+                color = "text-weak",
+                truncate = true,
+                shrink = true,
+                minW = 0,
+                grow = 1,
+            }) }
+            local percent = clampPercent(progress.percent)
+            if percent ~= nil then
+                table.insert(line, ui.badge({ text = tostring(percent) .. "%" }))
+            end
+            if type(progress.step) == "string" and progress.step ~= "" then
+                table.insert(line, text(shortText(progress.step, 40), { size = 11, color = "text-weaker", noWrap = true }))
+            end
+            table.insert(children, ui.row({ w = "full", align = "center", gap = 6 }, line))
+        end
     end
 
     return ui.col({
@@ -240,10 +376,7 @@ local function taskRow(env: any, v: View, task: any): UiNode
         role = "button",
         focusable = true,
         onPress = v:Handler(function() env.selectTask(task.id) end),
-    }, {
-        ui.row({ w = "full", align = "center", gap = 8 }, top),
-        ui.row({ w = "full", align = "center", gap = 8 }, meta),
-    })
+    }, children)
 end
 
 local function taskList(env: any, v: View): UiNode
@@ -351,7 +484,133 @@ local function questionCard(env: any, v: View, task: any): UiNode?
     }, children)
 end
 
+-- Live progress card: "Doing now" with summary, step, percent and updated time.
+local function progressCard(task: any): UiNode?
+    local progress = taskProgress(task)
+    if progress == nil then return nil end
+    local children = {
+        text("Doing now", { size = 12, weight = "semibold", color = "text-strong" }),
+    }
+    local summary = tostring(progress.summary or "")
+    if summary ~= "" then
+        table.insert(children, ui.text(summary, { size = 13, color = "text-base", wrap = true, selectable = true }))
+    end
+    local percent = clampPercent(progress.percent)
+    if type(progress.step) == "string" and progress.step ~= "" then
+        table.insert(children, infoRow("Step", progress.step))
+    end
+    if percent ~= nil then
+        table.insert(children, infoRow("Percent", tostring(percent) .. "%"))
+    end
+    if progress.updated_at ~= nil then
+        table.insert(children, ui.text("Updated " .. formatTime(progress.updated_at), {
+            size = 11,
+            color = "text-weaker",
+        }))
+    end
+    return ui.col({
+        w = "full",
+        gap = 6,
+        pad = 12,
+        radius = 6,
+        fill = "surface-1",
+        border = "border-weak",
+        borderWidth = 1,
+    }, children)
+end
+
+-- Agent card: id / name / mode / model / description for the assigned agent,
+-- resolved from the board.agents array with a fallback to task.agent.
+local function agentCard(agents: { any }, task: any): UiNode
+    local agentID = tostring(task.agent or "")
+    local agent = findAgent(agents, task.agent)
+    local name = agentName(agents, task.agent, "worker")
+    local children = {
+        text("Agent", { size = 12, weight = "semibold", color = "text-weak" }),
+    }
+    table.insert(children, infoRow("Name", name))
+    local shownID = agentID
+    if agent ~= nil and type(agent.id) == "string" and agent.id ~= "" then shownID = agent.id end
+    table.insert(children, infoRow("Id", if shownID ~= "" then shownID else "—"))
+    local mode = ""
+    if agent ~= nil and type(agent.mode) == "string" then mode = agent.mode end
+    table.insert(children, infoRow("Mode", if mode ~= "" then mode else "—"))
+    local model = ""
+    if agent ~= nil then model = modelLabel(agent.model) end
+    table.insert(children, infoRow("Model", if model ~= "" then model else "—"))
+    local description = ""
+    if agent ~= nil and type(agent.description) == "string" then description = agent.description end
+    table.insert(children, infoRow("Description", if description ~= "" then description else "No description"))
+    return ui.col({
+        w = "full",
+        gap = 5,
+        pad = 12,
+        radius = 6,
+        fill = "surface-1",
+        border = "border-weak",
+        borderWidth = 1,
+    }, children)
+end
+
+-- Compact per-agent board summary: agent name plus running/done task counts.
+local function agentSummary(env: any): UiNode?
+    local agents = boardAgents(env)
+    local tasks = env.tasks()
+    local order = {}
+    local rows = {}
+    local function bucket(key: string, name: string)
+        local row = rows[key]
+        if row == nil then
+            row = { name = name, running = 0, done = 0 }
+            rows[key] = row
+            table.insert(order, key)
+        end
+        return row
+    end
+    for _, agent in ipairs(agents) do
+        if type(agent.id) == "string" and agent.id ~= "" then
+            bucket(agent.id, agentName(agents, agent.id, agent.id))
+        end
+    end
+    for _, task in ipairs(tasks) do
+        local key = tostring(task.agent or "worker")
+        local row = bucket(key, agentName(agents, task.agent, "worker"))
+        if task.status == "running" then
+            row.running += 1
+        elseif task.status == "done" then
+            row.done += 1
+        end
+    end
+    if #order == 0 then return nil end
+    table.sort(order, function(a, b)
+        local ra, rb = rows[a], rows[b]
+        if ra.name == rb.name then return a < b end
+        return ra.name < rb.name
+    end)
+    local children = {
+        text("Agents", { size = 12, weight = "semibold", color = "text-weaker" }),
+    }
+    for _, key in ipairs(order) do
+        local row = rows[key]
+        table.insert(children, ui.row({ w = "full", align = "center", gap = 6 }, {
+            text(row.name, { size = 12, color = "text-weak", truncate = true, shrink = true, minW = 0, grow = 1 }),
+            ui.badge({ text = tostring(row.running) .. " running" }),
+            ui.badge({ text = tostring(row.done) .. " done" }),
+        }))
+    end
+    return ui.col({
+        w = "full",
+        gap = 5,
+        pad = 10,
+        radius = 6,
+        fill = "surface-1",
+        border = "border-weak",
+        borderWidth = 1,
+    }, children)
+end
+
 local function taskDetail(env: any, v: View, task: any): UiNode
+    local agents = boardAgents(env)
     local children = {
         ui.row({ w = "full", align = "center", gap = 8 }, {
             ui.text(tostring(task.id or ""), { mono = true, size = 12, color = "text-weaker", noWrap = true }),
@@ -366,19 +625,29 @@ local function taskDetail(env: any, v: View, task: any): UiNode
             }),
             statusPill(task.status),
         }),
+    }
+    -- Optional lead-facing task description, distinct from the goal.
+    if type(task.description) == "string" and task.description ~= "" then
+        table.insert(children, ui.col({ w = "full", gap = 2 }, {
+            text("Description", { size = 11, weight = "semibold", color = "text-weaker" }),
+            ui.text(task.description, { size = 13, color = "text-base", wrap = true, selectable = true }),
+        }))
+    end
+    table.insert(children, ui.col({ w = "full", gap = 2 }, {
+        text("Goal", { size = 11, weight = "semibold", color = "text-weaker" }),
         ui.text(tostring(task.goal or ""), {
             size = 13,
             color = "text-base",
             wrap = true,
             selectable = true,
         }),
-        ui.row({ w = "full", gap = 6, wrap = true }, {
-            ui.badge({ text = "priority " .. tostring(task.priority or 0) }),
-            ui.badge({ text = tostring(task.isolation or "shared") }),
-            ui.badge({ text = tostring(task.autonomy or "assume") }),
-            ui.badge({ text = "agent " .. tostring(task.agent or "worker") }),
-        }),
-    }
+    }))
+    table.insert(children, ui.row({ w = "full", gap = 6, wrap = true }, {
+        ui.badge({ text = "priority " .. tostring(task.priority or 0) }),
+        ui.badge({ text = tostring(task.isolation or "shared") }),
+        ui.badge({ text = tostring(task.autonomy or "assume") }),
+        ui.badge({ text = "agent " .. agentName(agents, task.agent, "worker") }),
+    }))
     if type(task.depends_on) == "table" and #task.depends_on > 0 then
         table.insert(children, text("Depends on: " .. table.concat(task.depends_on, ", "), {
             size = 12,
@@ -386,6 +655,10 @@ local function taskDetail(env: any, v: View, task: any): UiNode
             wrap = true,
         }))
     end
+
+    local progress = progressCard(task)
+    if progress then table.insert(children, progress) end
+    table.insert(children, agentCard(agents, task))
 
     local question = questionCard(env, v, task)
     if question then table.insert(children, question) end
@@ -543,6 +816,8 @@ function view.render(env: any, v: View, props: PanelProps): UiNode?
             if picker then table.insert(body, picker) end
             local countRow = counts(env, v)
             if countRow then table.insert(body, countRow) end
+            local agentsRow = agentSummary(env)
+            if agentsRow then table.insert(body, agentsRow) end
 
             local list = taskList(env, v)
             local detail = if task then taskDetail(env, v, task) else nil

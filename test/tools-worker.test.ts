@@ -40,7 +40,7 @@ interface Call {
 type Override = (sessionID: string, input: unknown) => unknown
 type Overrides = Record<string, Override | undefined>
 
-const WORKER_METHODS = ["note", "done", "ask", "block"] as const
+const WORKER_METHODS = ["note", "progress", "done", "ask", "block"] as const
 
 function makeWorkerManager(overrides: Overrides = {}) {
   const calls: Call[] = []
@@ -74,6 +74,7 @@ interface WorkerCase {
 
 const CASES: WorkerCase[] = [
   { name: "kaban_note", method: "note", input: { text: "made progress", finding: true } },
+  { name: "kaban_progress", method: "progress", input: { summary: "implementing", step: "tests", percent: 50 } },
   { name: "kaban_done", method: "done", input: { result: RESULT } },
   { name: "kaban_ask", method: "ask", input: { question: "Which path?", options: ["a", "b"] } },
   { name: "kaban_block", method: "block", input: { reason: "API is unavailable" } },
@@ -95,12 +96,12 @@ async function setup(overrides: Overrides = {}) {
 }
 
 describe("worker tool registration", () => {
-  it("registers exactly the four worker tools in contract order", async () => {
+  it("registers exactly the five worker tools in contract order", async () => {
     const { registration, host, tools } = await setup()
 
     expect(registration).toBeDefined()
     expect(host.batches).toHaveLength(1)
-    expect(tools).toHaveLength(4)
+    expect(tools).toHaveLength(5)
     expect(tools.map((entry) => entry.name)).toEqual([...WORKER_TOOL_NAMES])
   })
 
@@ -243,8 +244,8 @@ describe("worker tool execution", () => {
 
     expect(hostA.batches).toHaveLength(1)
     expect(hostB.batches).toHaveLength(1)
-    expect(hostA.batches[0]).toHaveLength(4)
-    expect(hostB.batches[0]).toHaveLength(4)
+    expect(hostA.batches[0]).toHaveLength(5)
+    expect(hostB.batches[0]).toHaveLength(5)
     expect(hostA.batches[0]).not.toBe(hostB.batches[0])
 
     const resultA = await findTool(hostA.batches[0], "kaban_note").execute(

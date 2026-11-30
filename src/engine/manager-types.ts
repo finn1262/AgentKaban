@@ -1,8 +1,10 @@
+import type { AgentDescriptor } from "../core/ports"
 import type { Board, BoardConfig, Preset, Task } from "../core/types"
 import type { BoardDetailView, BoardSummaryView, EventView } from "../rpc"
 import type {
-  AmendInput, AnswerInput, AskInput, AwaitInput, BlockInput, CancelInput, DelegateInput,
-  DoneInput, GetInput, HaltInput, MessageInput, NoteInput, RetryInput, StatusInput,
+  AgentsInput, AmendInput, AnswerInput, AskInput, AwaitInput, BlockInput, CancelInput,
+  DelegateInput, DoneInput, GetInput, HaltInput, MessageInput, NoteInput, ProgressInput,
+  RetryInput, StatusInput,
 } from "../tools/schemas"
 
 /**
@@ -19,6 +21,9 @@ export interface DelegateTaskResult {
   id: string
   alias?: string
   title: string
+  description?: string
+  goal: string
+  agent: string
   status: string
   priority: number
 }
@@ -34,7 +39,9 @@ export interface AwaitItem {
   id: string
   title: string
   status: string
+  agent?: string
   digest?: string
+  progress?: string
   waiting_reason?: string
 }
 
@@ -52,8 +59,11 @@ export interface StatusRow {
   status: string
   priority: number
   agent: string
+  agent_name?: string
   attempt: number
   detail: string
+  description?: string
+  progress?: string
 }
 
 export interface StatusResult {
@@ -87,12 +97,18 @@ export interface SummaryResult {
   failed: number
 }
 
+export interface AgentsResult {
+  agents: AgentDescriptor[]
+  text: string
+}
+
 export interface KabanManagerApi {
   identity(sessionID: string): Identity
   start(): Promise<void>
   dispose(): Promise<void>
 
   delegate(sessionID: string, input: DelegateInput): Promise<DelegateResult>
+  agents(sessionID: string, input: AgentsInput): Promise<AgentsResult>
   await(sessionID: string, input: AwaitInput): Promise<AwaitResult>
   status(sessionID: string, input: StatusInput): Promise<StatusResult>
   get(sessionID: string, input: GetInput): Promise<GetResult>
@@ -104,6 +120,7 @@ export interface KabanManagerApi {
   halt(sessionID: string, input: HaltInput): Promise<ActionResult>
 
   note(sessionID: string, input: NoteInput): Promise<ActionResult>
+  progress(sessionID: string, input: ProgressInput): Promise<ActionResult>
   done(sessionID: string, input: DoneInput): Promise<ActionResult>
   ask(sessionID: string, input: AskInput): Promise<ActionResult>
   block(sessionID: string, input: BlockInput): Promise<ActionResult>

@@ -1,5 +1,20 @@
 import type { ModelRef, Task, Result, Question, WaitingReason } from "./types"
 
+/** A project agent as the host sees it. Safe to serialize to the board view. */
+export interface AgentDescriptor {
+  id: string
+  name: string
+  description?: string
+  mode: string
+  hidden: boolean
+  model?: ModelRef
+}
+
+/** Narrow host port for the project agent catalog. */
+export interface AgentCatalog {
+  list(directory?: string): Promise<AgentDescriptor[]> | AgentDescriptor[]
+}
+
 /** Narrow host port so every engine module can be tested with a fake. */
 export interface SessionHost {
   create(input: {
@@ -10,6 +25,11 @@ export interface SessionHost {
     parentID?: string
     model?: ModelRef
   }): Promise<{ id: string }>
+  /**
+   * Current model of a session. The manager uses the lead's model as the default for
+   * workers so a board runs on the same model the user chose for the lead.
+   */
+  model?(sessionID: string): Promise<ModelRef | undefined>
   prompt(input: { sessionID: string; text: string }): Promise<void>
   synthetic(input: { sessionID: string; text: string }): Promise<void>
   interrupt(input: { sessionID: string }): Promise<void>

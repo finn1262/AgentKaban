@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import { KabanManager } from "../engine/manager"
 import { createVerifierRunner } from "../engine/verifier"
+import { createAgentCatalog } from "../host/agents"
 import { createSessionHost } from "../host/sessions"
 import { createWorktreeHost } from "../host/worktrees"
 import { registerLeadTools } from "../tools/lead"
@@ -46,6 +47,7 @@ export default Plugin.define({
     const manager = new KabanManager({
       directory,
       sessions: createSessionHost(ctx),
+      agents: createAgentCatalog(ctx),
       // Worktree tasks fail closed when the host has no project identity; never
       // invent a projectID for ctx.worktree.create.
       ...(projectID ? { worktrees: createWorktreeHost(ctx) } : {}),

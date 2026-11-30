@@ -41,6 +41,7 @@ type Overrides = Record<string, Override | undefined>
 
 const LEAD_METHODS = [
   "delegate",
+  "agents",
   "await",
   "status",
   "get",
@@ -78,6 +79,7 @@ interface LeadCase {
 
 const CASES: LeadCase[] = [
   { name: "kaban_delegate", method: "delegate", input: { tasks: [{ title: "A", goal: "B" }] } },
+  { name: "kaban_agents", method: "agents", input: {} },
   { name: "kaban_await", method: "await", input: { wait_for: "any" } },
   { name: "kaban_status", method: "status", input: {} },
   { name: "kaban_get", method: "get", input: { task: "T-1" } },
@@ -105,12 +107,12 @@ async function setup(overrides: Overrides = {}) {
 }
 
 describe("lead tool registration", () => {
-  it("registers exactly the ten lead tools in contract order", async () => {
+  it("registers exactly the eleven lead tools in contract order", async () => {
     const { registration, host, tools } = await setup()
 
     expect(registration).toBeDefined()
     expect(host.batches).toHaveLength(1)
-    expect(tools).toHaveLength(10)
+    expect(tools).toHaveLength(11)
     expect(tools.map((entry) => entry.name)).toEqual([...LEAD_TOOL_NAMES])
   })
 
@@ -239,8 +241,8 @@ describe("lead tool execution", () => {
 
     expect(hostA.batches).toHaveLength(1)
     expect(hostB.batches).toHaveLength(1)
-    expect(hostA.batches[0]).toHaveLength(10)
-    expect(hostB.batches[0]).toHaveLength(10)
+    expect(hostA.batches[0]).toHaveLength(11)
+    expect(hostB.batches[0]).toHaveLength(11)
     expect(hostA.batches[0]).not.toBe(hostB.batches[0])
 
     const resultA = await findTool(hostA.batches[0], "kaban_halt").execute(

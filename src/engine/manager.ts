@@ -11,12 +11,21 @@ import { creationAllowed, dispatchAllowed, estimateTaskTokens } from "./budget"
 import { createLease, expired, needsNudge, renewLease } from "./leases"
 import { LockTable } from "./locks"
 import { Notifier } from "./notifier"
-import { validateAmend, validateDrafts, validateResult, type DraftTask } from "./policy"
+import { validateAmend, validateDrafts, validateProgress, validateResult, type DraftTask } from "./policy"
 import { criticalPath, selectRunnable, unblockTasks } from "./scheduler"
 import { formatVerification, verifyTask } from "./verifier"
-import type { Clock, SessionHost, VerifierRunner, WorktreeHandle, WorktreeHost } from "../core/ports"
+import type {
+  AgentCatalog,
+  AgentDescriptor,
+  Clock,
+  SessionHost,
+  VerifierRunner,
+  WorktreeHandle,
+  WorktreeHost,
+} from "../core/ports"
 import type {
   ActionResult,
+  AgentsResult,
   AwaitItem,
   AwaitResult,
   DelegateResult,
@@ -29,6 +38,7 @@ import type {
   SummaryResult,
 } from "./manager-types"
 import type {
+  AgentsInput,
   AmendInput,
   AnswerInput,
   AskInput,
@@ -41,6 +51,7 @@ import type {
   HaltInput,
   MessageInput,
   NoteInput,
+  ProgressInput,
   RetryInput,
   StatusInput,
 } from "../tools/schemas"
@@ -63,6 +74,8 @@ export interface KabanManagerOptions {
   /** Project root used when a session has no more specific working directory. */
   directory: string
   sessions: SessionHost
+  /** Optional project agent catalog; when present, agent ids are validated. */
+  agents?: AgentCatalog
   worktrees?: WorktreeHost
   verifier?: VerifierRunner
   clock?: Clock
@@ -163,13 +176,36 @@ function eventView(event: KabanEvent): EventView {
 }
 
 function oneLineTask(task: Task): string {
-  const bits = [task.id, task.status]
+  const bits = [task.id, task.status, "agent=" + (task.agent || "default")]
   if (task.alias) bits.push("(" + task.alias + ")")
   bits.push(task.title)
   if (task.status === "waiting_lead" && task.waiting_reason) bits.push("[" + task.waiting_reason + "]")
+  if (task.progress?.summary) bits.push("now: " + clean(task.progress.summary))
   if (task.result?.digest) bits.push("digest: " + clean(task.result.digest))
   return bits.join(" ")
 }
+
+const progressLine = (task: Task): string | undefined => {
+  const progress = task.progress
+  if (!progress || !progress.summary) return undefined
+  const bits = [clean(progress.summary)]
+  if (progress.step) bits.push(clean(progress.step))
+  if (typeof progress.percent === "number") bits.push(progress.percent + "%")
+  return bits.join(" · ")
+}
+
+const agentNameOf = (agents: readonly AgentDescriptor[], id: string): string | undefined => {
+  const agent = agents.find((entry) => entry.id === id)
+  return agent && agent.name && agent.name !== agent.id ? agent.name : undefined
+}
+
+const modelText = (agent: AgentDescriptor): string => {
+  if (!agent.model) return "-"
+  return agent.model.providerID + "/" + agent.model.id + (agent.model.variant ? "#" + agent.model.variant : "")
+}
+
+const compareAgents = (left: AgentDescriptor, right: AgentDescriptor): number =>
+  left.name.localeCompare(right.name) || left.id.localeCompare(right.id)
 
 function questionLine(task: Task): string | undefined {
   if (!task.question) return undefined
@@ -184,6 +220,7 @@ function questionLine(task: Task): string | undefined {
  */
 export class KabanManager implements KabanManagerApi {
   private readonly options: KabanManagerOptions
+  private readonly agentCatalog?: AgentCatalog
   private readonly sessions: SessionHost
   private readonly worktrees?: WorktreeHost
   private readonly verifier: VerifierRunner
@@ -206,6 +243,7 @@ export class KabanManager implements KabanManagerApi {
 
   constructor(options: KabanManagerOptions) {
     this.options = options
+    this.agentCatalog = options.agents
     this.sessions = options.sessions
     this.worktrees = options.worktrees
     this.verifier = options.verifier ?? { run: async () => ({ code: 1, output: "no verifier configured", timedOut: false }) }
@@ -408,6 +446,67 @@ export class KabanManager implements KabanManagerApi {
       if (directory) return directory
     }
     return this.options.directory
+  }
+
+  /** Host catalog, including hidden agents. A missing or failing host yields []. */
+  private async catalog(directory: string | undefined): Promise<AgentDescriptor[]> {
+    if (!this.agentCatalog) return []
+    try {
+      const list = await this.agentCatalog.list(directory)
+      return Array.isArray(list) ? list.filter((agent) => !!agent && !!agent.id) : []
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * The lead session's current model. AgentKaban makes this the worker default so the
+   * whole board runs on the model the user chose, unless a task names a configured tier.
+   */
+  private async leadModel(boardID: string): Promise<ModelRef | undefined> {
+    if (!this.sessions.model) return undefined
+    try {
+      return await this.sessions.model(boardID)
+    } catch {
+      return undefined
+    }
+  }
+
+  private resolveAgent(input: string, catalog: readonly AgentDescriptor[]): AgentDescriptor | undefined {
+    const value = input.trim()
+    if (!value) return undefined
+    return (
+      catalog.find((agent) => agent.id === value) ??
+      catalog.find((agent) => agent.name === value) ??
+      catalog.find((agent) => agent.id.toLowerCase() === value.toLowerCase()) ??
+      catalog.find((agent) => agent.name.toLowerCase() === value.toLowerCase())
+    )
+  }
+
+  /**
+   * Resolve explicit agent names/ids to canonical ids before a batch is validated.
+   * Only explicit assignments are checked; the board default is left to the host.
+   */
+  private async resolveAgentDrafts(
+    directory: string,
+    drafts: DraftTask[],
+  ): Promise<{ tasks: DraftTask[]; errors: string[] }> {
+    const catalog = await this.catalog(directory)
+    if (!catalog.length) return { tasks: drafts, errors: [] }
+    const errors: string[] = []
+    const available = catalog.map((agent) => agent.id).sort().join(", ")
+    const tasks = drafts.map((draft, index) => {
+      if (!draft || typeof draft !== "object" || typeof draft.agent !== "string" || !draft.agent.trim()) {
+        return draft
+      }
+      const agent = this.resolveAgent(draft.agent, catalog)
+      if (!agent) {
+        errors.push("task " + (index + 1) + " agent: unknown agent \"" + draft.agent + "\"; available: " + available)
+        return draft
+      }
+      return { ...draft, agent: agent.id }
+    })
+    return { tasks, errors }
   }
 
   private async ensureBoard(boardID: string, directoryOverride?: string): Promise<Runtime> {
@@ -661,7 +760,11 @@ export class KabanManager implements KabanManagerApi {
         }
       }
       if (!sessionID) {
-        const model: ModelRef | undefined = fresh.model_tier ? board.config.model_tiers[fresh.model_tier] : undefined
+        // A task may pin a configured model tier. Otherwise workers inherit the lead's
+        // current model, so the user does not have to configure a second model.
+        const model: ModelRef | undefined = fresh.model_tier
+          ? board.config.model_tiers[fresh.model_tier]
+          : await this.leadModel(board.id)
         try {
           const created = await this.sessions.create({
             title: "AgentKaban " + fresh.id + " " + fresh.title,
@@ -749,7 +852,11 @@ export class KabanManager implements KabanManagerApi {
       }
       const rate = creationAllowed(board, this.now())
       if (!rate.ok) throw new Error("creation rate limit reached: " + (rate.reason ?? "try later"))
-      const validated = validateDrafts(board, input.tasks as DraftTask[], this.now())
+      const resolved = await this.resolveAgentDrafts(board.directory, input.tasks as DraftTask[])
+      if (resolved.errors.length) {
+        throw new Error("delegation rejected:\n" + resolved.errors.slice(0, 12).map((error) => "  " + error).join("\n"))
+      }
+      const validated = validateDrafts(board, resolved.tasks, this.now())
       if (!validated.ok || !validated.tasks) {
         const lines = validated.errors
           .slice(0, 12)
@@ -759,13 +866,30 @@ export class KabanManager implements KabanManagerApi {
       const created: DelegateTaskResult[] = []
       for (const task of validated.tasks) {
         await this.emit(runtime, { type: "task.created", actor: "lead", data: { task } })
-        created.push({ id: task.id, alias: task.alias, title: task.title, status: "pending", priority: task.priority })
+        created.push({
+          id: task.id,
+          alias: task.alias,
+          title: task.title,
+          description: task.description,
+          goal: task.goal,
+          agent: task.agent,
+          status: "pending",
+          priority: task.priority,
+        })
       }
       await this.emit(runtime, { type: "budget", actor: "engine", data: { tasks: validated.tasks.length } })
       const current = runtime.store.state
       void this.schedule(sessionID).catch(() => undefined)
       const path = criticalPath(current)
-      const lines = created.map((task) => task.id + (task.alias ? " (" + task.alias + ")" : "") + " " + task.title)
+      const lines = created.map(
+        (task) =>
+          task.id +
+          (task.alias ? " (" + task.alias + ")" : "") +
+          " [" +
+          task.agent +
+          "] " +
+          task.title,
+      )
       const text =
         "delegated " +
         created.length +
@@ -778,6 +902,49 @@ export class KabanManager implements KabanManagerApi {
         (path.length > 1 ? "\ncritical path (" + path.length + "): " + path.join(" -> ") : "")
       return { boardID: sessionID, tasks: created, critical_path: path, text: this.decorate(sessionID, text) }
     })
+  }
+
+  async agents(sessionID: string, input: AgentsInput): Promise<AgentsResult> {
+    const directory = await this.resolveDirectory(sessionID)
+    const catalog = await this.catalog(directory)
+    if (!catalog.length) {
+      return {
+        agents: [],
+        text:
+          "agent catalog is unavailable in this host; pass an agent id directly to kaban_delegate.agent or omit it to use the board default",
+      }
+    }
+    const includeHidden = input.include_hidden === true
+    const list = catalog
+      .filter((agent) => includeHidden || !agent.hidden)
+      .sort(compareAgents)
+    const board = this.runtimes.get(sessionID)?.store.state
+    const total = new Map<string, number>()
+    const running = new Map<string, number>()
+    if (board) {
+      for (const task of Object.values(board.tasks)) {
+        total.set(task.agent, (total.get(task.agent) ?? 0) + 1)
+        if (task.status === "running") running.set(task.agent, (running.get(task.agent) ?? 0) + 1)
+      }
+    }
+    const rows = list.map((agent) => [
+      agent.id === board?.config.worker_agent ? agent.id + " (default)" : agent.id,
+      agent.name,
+      agent.mode,
+      modelText(agent),
+      board ? (total.get(agent.id) ?? 0) + (running.get(agent.id) ? " (" + running.get(agent.id) + " running)" : "") : "-",
+      agent.description ?? "-",
+    ])
+    const text =
+      "agents for " +
+      directory +
+      " (" +
+      list.length +
+      (includeHidden ? "" : "; hidden omitted") +
+      "):\n" +
+      table(rows, ["id", "name", "mode", "model", "tasks", "description"]) +
+      "\nuse an id in kaban_delegate.agent; omit it to use the board default"
+    return { agents: list, text: capText(text) }
   }
 
   async await(sessionID: string, input: AwaitInput): Promise<AwaitResult> {
@@ -826,8 +993,10 @@ export class KabanManager implements KabanManagerApi {
       .map((id) => current.tasks[id])
       .filter((task): task is Task => !!task)
       .map((task) => {
-        const item: AwaitItem = { id: task.id, title: task.title, status: task.status }
+        const item: AwaitItem = { id: task.id, title: task.title, status: task.status, agent: task.agent }
         if (task.result?.digest) item.digest = task.result.digest
+        const progress = progressLine(task)
+        if (progress) item.progress = progress
         if (task.waiting_reason) item.waiting_reason = task.waiting_reason
         return item
       })
@@ -835,6 +1004,8 @@ export class KabanManager implements KabanManagerApi {
     const timedOut = items.length > 0 && !items.every((item) => isSettledStatus(item.status as Status))
     const lines = items.map((item) => {
       const bits = [item.status, item.id]
+      if (item.agent) bits.push("@" + item.agent)
+      if (item.progress) bits.push("now: " + item.progress)
       if (item.digest) bits.push("digest: " + item.digest)
       if (item.waiting_reason) bits.push("[" + item.waiting_reason + "]")
       if (item.status === "waiting_lead") {
@@ -867,9 +1038,13 @@ export class KabanManager implements KabanManagerApi {
     const limit = Math.max(1, Math.min(MAX_STATUS_ROWS, input.limit ?? DEFAULT_STATUS_PAGE))
     const start = Math.max(0, Math.floor(input.cursor ?? 0))
     const slice = filtered.slice(start, start + limit)
+    const agents = await this.catalog(board.directory)
     const rows: StatusRow[] = slice.map((task) => {
-      const detail = task.result?.digest ?? task.question?.text ?? task.waiting_reason ?? task.lease?.session ?? ""
-      return {
+      const detail =
+        task.status === "running"
+          ? progressLine(task) ?? task.description ?? task.lease?.session ?? ""
+          : task.result?.digest ?? task.question?.text ?? task.waiting_reason ?? task.description ?? ""
+      const row: StatusRow = {
         id: task.id,
         title: task.title,
         status: task.status,
@@ -878,9 +1053,27 @@ export class KabanManager implements KabanManagerApi {
         attempt: task.attempt,
         detail: clean(detail),
       }
+      const name = agentNameOf(agents, task.agent)
+      if (name) row.agent_name = name
+      if (task.description) row.description = task.description
+      const progress = progressLine(task)
+      if (progress) row.progress = progress
+      return row
     })
     const counts = countsOf(board)
-    const lines = rows.map((row) => row.id + " P" + row.priority + " " + row.status + " " + row.title + (row.detail ? " - " + row.detail : ""))
+    const lines = rows.map(
+      (row) =>
+        row.id +
+        " P" +
+        row.priority +
+        " " +
+        row.status +
+        " @" +
+        row.agent +
+        " " +
+        row.title +
+        (row.detail ? " - " + row.detail : ""),
+    )
     const next = start + slice.length < filtered.length ? start + slice.length : undefined
     const body = [
       "board " + board.id + " " + board.status + " preset=" + board.preset,
@@ -904,10 +1097,16 @@ export class KabanManager implements KabanManagerApi {
     const board = runtime.store.state
     const task = this.resolveTask(board, input.task)
     const fields = input.fields && input.fields.length ? input.fields : []
+    const wantsProgress = fields.includes("progress")
     const events = (await runtime.store.readEvents(1, 5000)).events
       .filter((event) => event.task === task.id)
       .map(eventView)
     const sections: string[] = [oneLineTask(task)]
+    if (task.description) sections.push("description:\n" + task.description)
+    sections.push("goal:\n" + task.goal)
+    if (task.progress && !wantsProgress) {
+      sections.push("progress:\n" + JSON.stringify(task.progress, null, 2))
+    }
     let logTail: string | undefined
     let brief: string | undefined
     let next: number | undefined
@@ -918,6 +1117,9 @@ export class KabanManager implements KabanManagerApi {
           break
         case "question":
           sections.push("question:\n" + JSON.stringify(task.question ?? null, null, 2))
+          break
+        case "progress":
+          sections.push("progress:\n" + JSON.stringify(task.progress ?? null, null, 2))
           break
         case "verification":
           sections.push("verification:\n" + JSON.stringify(task.verification ?? null, null, 2))
@@ -988,9 +1190,24 @@ export class KabanManager implements KabanManagerApi {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
       if (isTerminal(task.status)) throw new Error(task.id + " is " + task.status + " and cannot be amended")
-      const check = validateAmend(task, input.patch as Record<string, unknown>, board)
-      if (!check.ok) throw new Error("amend rejected:\n" + check.errors.join("\n"))
       const patch: Record<string, unknown> = { ...input.patch }
+      if (typeof patch.agent === "string") {
+        const catalog = await this.catalog(board.directory)
+        if (catalog.length) {
+          const agent = this.resolveAgent(patch.agent, catalog)
+          if (!agent) {
+            throw new Error(
+              "unknown agent \"" +
+                patch.agent +
+                "\"; available: " +
+                catalog.map((entry) => entry.id).sort().join(", "),
+            )
+          }
+          patch.agent = agent.id
+        }
+      }
+      const check = validateAmend(task, patch, board)
+      if (!check.ok) throw new Error("amend rejected:\n" + check.errors.join("\n"))
       if (patch.touches !== undefined) patch.touches = { ...task.touches, ...(input.patch.touches ?? {}) }
       await this.emit(runtime, {
         type: "task.patch",
@@ -1138,6 +1355,43 @@ export class KabanManager implements KabanManagerApi {
       this.notify(runtime.store.boardID, "finding " + task.id + ": " + clean(input.text), "deferred")
     }
     return { ok: true, task: runtime.store.state.tasks[task.id], text: this.decorate(runtime.store.boardID, "noted " + task.id) }
+  }
+
+  async progress(sessionID: string, input: ProgressInput): Promise<ActionResult> {
+    const { runtime, task } = this.requireWorker(sessionID)
+    return this.idempotent(runtime.store.boardID, input.idempotency_key, async () => {
+      const check = validateProgress({
+        summary: input.summary,
+        step: input.step,
+        percent: input.percent,
+      })
+      if (!check.ok) {
+        throw new Error("progress rejected, shorten it and call kaban_progress again:\n" + check.errors.join("\n"))
+      }
+      const now = this.now()
+      const progress: Task["progress"] = {
+        summary: clean(input.summary),
+        ...(input.step !== undefined && input.step.trim() ? { step: clean(input.step) } : {}),
+        ...(input.percent !== undefined ? { percent: input.percent } : {}),
+        updated_at: now,
+      }
+      const patch: Partial<Omit<Task, "id" | "status">> = { progress }
+      if (task.lease) patch.lease = renewLease(task.lease, now, runtime.store.state.config.lease_ms)
+      await this.emit(runtime, {
+        type: "task.patch",
+        actor: "worker",
+        task: task.id,
+        data: { patch },
+      })
+      return {
+        ok: true,
+        task: runtime.store.state.tasks[task.id],
+        text: this.decorate(
+          runtime.store.boardID,
+          "progress saved for " + task.id + ": " + clean(progress.summary),
+        ),
+      }
+    })
   }
 
   async done(sessionID: string, input: DoneInput): Promise<ActionResult> {
@@ -1330,6 +1584,7 @@ export class KabanManager implements KabanManagerApi {
   async boardView(boardID: string): Promise<BoardDetailView> {
     const runtime = this.runtime(boardID)
     const board = runtime.store.state
+    const agents = await this.catalog(board.directory)
     const events: EventView[] = []
     const page = await runtime.store.readEvents(Math.max(1, board.last_seq - 49), 50)
     for (const event of page.events) events.push(eventView(event))
@@ -1343,6 +1598,7 @@ export class KabanManager implements KabanManagerApi {
     return {
       board: summaryOf(runtime),
       config: board.config,
+      agents,
       tasks: Object.values(board.tasks).sort((left, right) => compareIDs(left.id, right.id)),
       events,
       locks,
@@ -1461,13 +1717,29 @@ export class KabanManager implements KabanManagerApi {
     if (!runtime) return undefined
     const board = runtime.store.state
     const waiting = Object.values(board.tasks).filter((task) => task.status === "waiting_lead")
+    const running = Object.values(board.tasks).filter((task) => task.status === "running")
     const lines = [
       "AgentKaban board " + board.id + " (" + board.status + ")",
       this.statsLine(board),
     ]
+    for (const task of running.slice(0, 6)) {
+      const progress = progressLine(task)
+      lines.push(
+        "running " +
+          task.id +
+          " @" +
+          task.agent +
+          " " +
+          task.title +
+          (progress ? " - now: " + progress : ""),
+      )
+    }
+    if (running.length > 6) lines.push("(" + (running.length - 6) + " more running; call kaban_status)")
     for (const task of waiting.slice(0, 8)) {
       const question = questionLine(task)
-      lines.push("waiting_lead " + task.id + " " + task.title + (question ? " - " + question : ""))
+      lines.push(
+        "waiting_lead " + task.id + " @" + task.agent + " " + task.title + (question ? " - " + question : ""),
+      )
     }
     if (waiting.length > 8) lines.push("(" + (waiting.length - 8) + " more waiting_lead; call kaban_status)")
     lines.push("After compaction, call kaban_status before assuming board state.")

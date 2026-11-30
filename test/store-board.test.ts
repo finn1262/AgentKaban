@@ -510,7 +510,7 @@ describe("BoardStore", () => {
     const markdown = await readFile(join(store.root, "board.md"), "utf8")
     expect(markdown).toContain("# AgentKaban board ses_lead")
     expect(markdown).toContain("- Status: active")
-    expect(markdown).toContain("| T-1 | Build thing | P2 | build | 0 | - |")
+    expect(markdown).toContain("| T-1 | Build thing | - | P2 | build | 0 | - |")
     expect(markdown).toContain("## Ready")
     expect(markdown).toContain("## Recent events")
     expect(markdown).toContain("created T-1 Build thing")

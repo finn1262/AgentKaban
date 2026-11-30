@@ -175,7 +175,7 @@ add host classes but must keep these.
 | `.akb-node--failed` | same | Red border and signal. |
 | `.akb-node--cancelled` | same | Grey, 58% opacity, dashed stroke, struck title. |
 | `.akb-node-title` | `<text>`/span | 12px semibold node label; `fill` and `color` both set. |
-| `.akb-node-meta` | `<text>`/span | 9px mono uppercase id/status/budget/lease. |
+| `.akb-node-meta` | `<text>`/span | 9px mono uppercase id/status/budget/lease. Second line carries `@agent`, third line progress percent (`NN%`) plus `attempt N`. |
 | `.akb-edge` | `<path>` | Default dependency edge, 1.2px, 24% text mix. |
 | `.akb-edge--active` | `<path>` | Active flow, blue dashed, animated dash offset. |
 
@@ -314,9 +314,17 @@ layer first and `aria-hidden="true"`; render nodes as focusable groups.
    onKeyDown={onNodeKeyDown} onClick={() => onSelect(task.id)}>
   <rect width={w} height={h} rx="8" />
   <text class="akb-node-title" x="10" y="22">{task.title}</text>
-  <text class="akb-node-meta" x="10" y="40">{task.id} · {task.status}</text>
+  <text class="akb-node-meta" x="10" y="40">{task.id} · {task.status} · @{task.agent}</text>
 </g>
 ```
+
+Each node also renders `@agent` (`@general`, …) on the meta line, a `NN%` progress
+percentage on the third line when `task.progress.percent` is known, and `attempt N`
+for retries. `LayoutTask` carries optional `agent`, `description` and `progress`;
+`LayoutNode` exposes `agent` and `progress`. The native `<title>` tooltip keeps
+`id title, status` and adds `@agent`, the full `task.description`, and the full
+progress summary (`Doing now: summary · step: … · NN%`) when present. Node
+`role="button"`, roving `tabindex`, click and keyboard behavior are unchanged.
 
 The toolbar uses `akb-btn akb-btn--ghost` and `akb-badge` (e.g. "critical path 4").
 Run/stop pulse is pure CSS; do not animate node transforms (it would move hit targets).
@@ -324,9 +332,19 @@ Node drag is not required; pan/zoom uses the canvas scroll and SVG viewBox.
 
 ### `task.tsx`
 
-Renders the drawer content only. It receives the task, its events, and callbacks for
-answer/retry/cancel. It owns the textarea draft and the focus trap; it does not call the
-SDK. Fields use `.akb-field` with `.akb-label` + `.akb-value` pairs. The question block
+Renders the drawer content only. It receives the task, its events, an `agents`
+catalog (`BoardDetailView.agents`, `AgentView[]`, passed down by `app.tsx`), and
+callbacks for answer/retry/cancel. It owns the textarea draft and the focus trap;
+it does not call the SDK. Fields use `.akb-field` with `.akb-label` + `.akb-value`
+pairs.
+
+Task content shown: assigned agent id plus, when the catalog has a matching entry,
+its display name, `mode`, `model` (`providerID/id` + `:variant`) and `description`;
+`Description` field for `task.description` (`board.description`); `Goal`; and, when
+`task.progress` exists, a prominent **Doing now** section (`board.progress`)
+rendered with the existing `akb-result` class: `summary`, optional `step`,
+optional `percent`, and `updated_at` (relative + clock, in a `<time>`). Completed
+tasks keep showing the final `task.result` exactly as before. The question block
 uses `.akb-question` → `.akb-options` → `.akb-option`; the selected or recommended
 option is an accent variant, not a hidden behaviour. The result block uses
 `.akb-result` → `.akb-digest`, then lists changes/artifacts/verification with

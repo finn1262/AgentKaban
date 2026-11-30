@@ -37,13 +37,38 @@ Skip the Rune copy with `node scripts/install.mjs --no-rune` or
 
 - Boards for the current folder, with the lead session's board selected by default.
 - Board counts, status, pause reason and preset switch.
-- Task list with status, attempts, risk, waiting reason and dependencies.
-- Task detail: goal, question and options, result digest/summary, changes and checks.
+- Task list with status, attempts, risk, waiting reason, dependencies, the assigned
+  agent's display name (from `board.agents`, falling back to `task.agent`) and a
+  short live progress summary (`task.progress`) when the worker reports one.
+- Task detail: optional task `description`, goal, a progress card ("Doing now"
+  with summary, step, percent and updated time from `task.progress`), an agent
+  card (id / name / mode / model / description resolved from `board.agents`),
+  question and options, result digest/summary, changes and checks.
+- Compact per-agent board summary: each agent's name plus running / done task
+  counts, so the lead sees which sub-agent owns what at a glance.
 - Actions: answer, retry, cancel, halt/resume, open worker session.
 - Recent events for the board.
 - A titlebar summary pill, `/kaban`, and **Ctrl/Cmd+Shift+K**.
 
 The dependency graph and the full Electron settings page are not ported yet.
+
+## Board payload fields used by the panel
+
+The `agentkaban.board` board snapshot includes, in addition to tasks, events
+and locks:
+
+- `agents`: `{ id, name, description?, mode, hidden, model? }[]`. `model`, when
+  present, is `{ providerID, id, variant? }`. The panel resolves a task's
+  assigned agent (`task.agent`) against this array for display name, mode,
+  model and description, and falls back to the raw `task.agent` value when no
+  matching agent is listed.
+- Each task may carry `description?: string`, an optional lead-facing summary
+  distinct from `goal`.
+- Each task may carry `progress?: { summary, step?, percent?, updated_at }`,
+  the worker's latest live update ("doing now"). `summary` is a short current
+  description; `step` is an optional short phase or next step; `percent` is an
+  optional 0-100 completion estimate; `updated_at` is epoch milliseconds. It
+  is replaced, not appended, and cleared when a new attempt starts.
 
 ## Architecture
 

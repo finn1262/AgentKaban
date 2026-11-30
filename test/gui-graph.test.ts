@@ -71,6 +71,25 @@ describe("computeLayout", () => {
     expect(layout.nodes[0].title).toBe("Task A")
   })
 
+  it("carries agent, progress and description through a deterministic layout", () => {
+    const progress = { summary: "running tests", step: "vitest", percent: 42, updated_at: 5 }
+    const value = { ...task("A"), agent: "general", description: "Fix the flaky test", progress }
+    const layout = computeLayout([value])
+    const node = at(layout, "A")
+    expect(node.agent).toBe("general")
+    expect(node.progress).toEqual(progress)
+    expect(node.task.description).toBe("Fix the flaky test")
+    expect(node.task.agent).toBe("general")
+    expect(computeLayout([value]).nodes).toEqual(layout.nodes)
+    expect(computeLayout([value, task("B")]).nodes.find((n) => n.id === "A")?.progress).toEqual(progress)
+  })
+
+  it("defaults agent to empty string and progress to undefined when absent", () => {
+    const node = at(computeLayout([task("A")]), "A")
+    expect(node.agent).toBe("")
+    expect(node.progress).toBeUndefined()
+  })
+
   it("is deterministic for shuffled input", () => {
     const tasks = [task("C", ["B"]), task("A"), task("B", ["A"]), task("D", ["A"], "ready", 0)]
     const first = computeLayout(tasks)

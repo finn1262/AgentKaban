@@ -105,6 +105,8 @@ function fakeContext(options: FakeOptions = {}) {
     tool: { transform: vi.fn(async () => ({ dispose: vi.fn(async () => undefined) })) },
     session: { hook, get: sessionGet },
     event: { subscribe },
+    // tolerate the agent catalog wired in as manager.options.agents
+    agent: { list: vi.fn(async () => ({ data: [] })) },
   } as unknown as Plugin.Context
   return { ctx, hooks, register, emit, dispose, subscribe, sessionGet, signalRef, releaseEvents }
 }
@@ -146,6 +148,7 @@ describePlugin("agentkaban plugin entry", () => {
     expect(manager.options.sessions).toBeDefined()
     expect(manager.options.worktrees).toBeDefined()
     expect(manager.options.verifier).toBeDefined()
+    expect(manager.options.agents).toBeDefined()
     expect(typeof manager.options.resolveDirectory).toBe("function")
     expect(manager.start).toHaveBeenCalledTimes(1)
     expect(register).toHaveBeenCalledWith(AgentKabanRpc, expect.any(Object))

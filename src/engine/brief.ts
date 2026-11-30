@@ -11,6 +11,7 @@ export const BRIEF_PREFIX = [
   "",
   "Allowed tools:",
   "- kaban_note: short progress notes; may be called repeatedly.",
+  "- kaban_progress: replace the live \"doing now\" summary; call it after starting and at meaningful milestones.",
   "- kaban_done: submit the result.",
   "- kaban_ask: ask one blocking question with concrete options and a recommended option.",
   "- kaban_block: report a blocker with evidence.",
@@ -182,12 +183,14 @@ function render(input: BriefInput, limits: RenderLimits, dependencyLimit: number
       "## Assignment",
       "board: " + (clean(board.id) || "(unknown board)"),
       "task: " + (clean(task.id) || "(unknown task)") + " " + (clean(task.title) || "(untitled)"),
+      "agent: " + (clean(task.agent) || "default"),
       "autonomy: " + autonomy,
     ].join("\n"),
   )
   blocks.push(
     [
       "## Task",
+      ...(clean(task.description) ? ["description: " + clean(task.description)] : []),
       "goal: " + renderGoal(task.goal, limits.goal),
       "context_refs:",
       ...renderRefs(task.context_refs ?? [], limits.contextRefs),

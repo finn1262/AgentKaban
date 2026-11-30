@@ -81,7 +81,9 @@ function fakeManager() {
     retry: vi.fn(),
     cancel: vi.fn(),
     halt: vi.fn(),
+    agents: vi.fn(async () => ({ agents: [], text: "" })),
     note: vi.fn(),
+    progress: vi.fn(),
     done: vi.fn(),
     ask: vi.fn(),
     block: vi.fn(),
@@ -89,6 +91,7 @@ function fakeManager() {
     boardView: vi.fn(async (_boardID: string) => ({
       board: summary,
       config: {},
+      agents: [{ id: "general", name: "General", mode: "primary", hidden: false }],
       tasks: [task],
       events: [],
       locks: [],
@@ -176,8 +179,18 @@ describe("registerAgentKabanRpc", () => {
     expect(raw.boardView).toHaveBeenCalledWith("ses_board")
     expect(board.board).toBeDefined()
     expect(board.critical_path).toEqual([])
+    expect(board.agents).toEqual([{ id: "general", name: "General", mode: "primary", hidden: false }])
     expect(raw.taskView).toHaveBeenCalledWith("ses_board", "T-1")
     expect(detail.task).not.toHaveProperty("session")
+  })
+
+  it("includes the agent catalog in the board payload", async () => {
+    const { handlers } = await registered()
+    const context = callContext()
+
+    const board = (await handlers.board({ boardID: "ses_board" }, context)) as { agents: unknown[] }
+
+    expect(board.agents).toEqual([{ id: "general", name: "General", mode: "primary", hidden: false }])
   })
 
   it("maps paged events and drops an undefined next cursor", async () => {

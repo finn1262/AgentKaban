@@ -34,6 +34,8 @@ const REQUIRED_KEYS = [
   "board.lease",
   "board.attempt",
   "board.agent",
+  "board.description",
+  "board.progress",
   "board.isolation",
   "board.criticalPath",
   "board.copy",

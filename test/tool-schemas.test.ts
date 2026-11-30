@@ -15,7 +15,9 @@ import {
   retryInput,
   cancelInput,
   haltInput,
+  agentsInput,
   noteInput,
+  progressInput,
   doneInput,
   askInput,
   blockInput,
@@ -57,16 +59,19 @@ const namedSchemas = [
   ["retry", retryInput],
   ["cancel", cancelInput],
   ["halt", haltInput],
+  ["agents", agentsInput],
   ["note", noteInput],
+  ["progress", progressInput],
   ["done", doneInput],
   ["ask", askInput],
   ["block", blockInput],
 ] as const
 
 describe("tool names", () => {
-  it("exports all fourteen tool names in lead/worker groups", () => {
+  it("exports all sixteen tool names in lead/worker groups", () => {
     expect([...LEAD_TOOL_NAMES]).toEqual([
       "kaban_delegate",
+      "kaban_agents",
       "kaban_await",
       "kaban_status",
       "kaban_get",
@@ -77,8 +82,8 @@ describe("tool names", () => {
       "kaban_cancel",
       "kaban_halt",
     ])
-    expect([...WORKER_TOOL_NAMES]).toEqual(["kaban_note", "kaban_done", "kaban_ask", "kaban_block"])
-    expect([...TOOL_NAMES]).toHaveLength(14)
+    expect([...WORKER_TOOL_NAMES]).toEqual(["kaban_note", "kaban_progress", "kaban_done", "kaban_ask", "kaban_block"])
+    expect([...TOOL_NAMES]).toHaveLength(16)
   })
 
   it("maps every tool name to its schema", () => {
@@ -130,6 +135,10 @@ describe("kaban_delegate", () => {
     expect(fields.priority.enum).toEqual([0, 1, 2, 3])
     expect(fields.priority.minimum).toBe(0)
     expect(fields.priority.maximum).toBe(3)
+    expect(fields.description.type).toBe("string")
+    expect(fields.description.minLength).toBe(1)
+    expect(fields.description.maxLength).toBe(500)
+    expect(required(asDict(props(root).tasks.items)).sort()).toEqual(["goal", "title"])
     expect(fields.alias.pattern).toBe("^[A-Za-z0-9_-]{1,32}$")
     expect(fields.budget.properties.max_turns.type).toBe("integer")
     expect(fields.budget.properties.max_minutes.type).toBe("number")
@@ -151,6 +160,7 @@ describe("kaban_delegate", () => {
       tasks: [
         {
           title: "Add response helpers",
+          description: "Add capText, paginate and table helpers.",
           goal: "Cap tool output and add cursors.",
           alias: "response",
           context_refs: ["src/tools/response.ts"],
@@ -168,6 +178,17 @@ describe("kaban_delegate", () => {
       ],
     }
     expect(input.tasks[0].alias).toBe("response")
+  })
+})
+
+describe("kaban_agents", () => {
+  it("lists agents with an optional include_hidden flag and no idempotency key", () => {
+    const root = asDict(agentsInput)
+    expect(root.type).toBe("object")
+    expect(root.required ?? []).toEqual([])
+    expect(keys(root)).toEqual(["include_hidden"])
+    expect(props(root).include_hidden.type).toBe("boolean")
+    expect(props(root).idempotency_key).toBeUndefined()
   })
 })
 
@@ -195,12 +216,12 @@ describe("read-only inputs", () => {
   it("get requires a task and enumerates sections", () => {
     const root = asDict(getInput)
     expect(required(root)).toEqual(["task"])
-    expect(props(root).fields.items.enum).toEqual(["result", "question", "log_tail", "verification", "brief"])
+    expect(props(root).fields.items.enum).toEqual(["result", "question", "progress", "log_tail", "verification", "brief"])
     expect(props(root).cursor.type).toBe("integer")
   })
 
   it("read-only schemas have no idempotency key", () => {
-    for (const value of [awaitInput, statusInput, getInput]) {
+    for (const value of [awaitInput, statusInput, getInput, agentsInput]) {
       expect(props(value).idempotency_key).toBeUndefined()
     }
   })
@@ -225,12 +246,14 @@ describe("lead mutations", () => {
       "budget",
       "context_refs",
       "depends_on",
+      "description",
       "goal",
       "priority",
       "review",
       "title",
       "touches",
     ])
+    expect(props(root).patch.properties.description.maxLength).toBe(500)
   })
 
   it("message caps text at 2000 characters", () => {
@@ -269,6 +292,20 @@ describe("worker mutations", () => {
     expect(props(root).text.type).toBe("string")
     expect(props(root).finding.type).toBe("boolean")
     expect(props(root).idempotency_key.type).toBe("string")
+  })
+
+  it("progress requires a summary and bounds step and percent", () => {
+    const root = asDict(progressInput)
+    expect(required(root)).toEqual(["summary"])
+    expect(props(root).summary.type).toBe("string")
+    expect(props(root).summary.minLength).toBe(1)
+    expect(props(root).step.type).toBe("string")
+    expect(props(root).step.minLength).toBe(1)
+    expect(props(root).percent.type).toBe("integer")
+    expect(props(root).percent.minimum).toBe(0)
+    expect(props(root).percent.maximum).toBe(100)
+    expect(props(root).idempotency_key.type).toBe("string")
+    expect(root.additionalProperties).toBe(false)
   })
 
   it("done requires a complete result", () => {
@@ -334,6 +371,7 @@ describe("idempotency", () => {
       cancelInput,
       haltInput,
       noteInput,
+      progressInput,
       doneInput,
       askInput,
       blockInput,

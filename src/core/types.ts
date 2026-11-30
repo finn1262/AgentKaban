@@ -92,6 +92,20 @@ export interface Followup {
   why: string
 }
 
+/**
+ * A live "what is the worker doing now" update. The worker owns the latest value;
+ * it is replaced (not appended) so status, await and the UI can always show one line.
+ */
+export interface TaskProgress {
+  /** <= 80 words. A short, current description of the work in flight. */
+  summary: string
+  /** Optional short phase or next step, for example "running tests". */
+  step?: string
+  /** Optional 0-100 completion estimate. */
+  percent?: number
+  updated_at: number
+}
+
 export interface Result {
   /** <= 60 words. This is the only text pushed to the lead on completion. */
   digest: string
@@ -135,6 +149,8 @@ export interface Task {
   /** Lead-chosen short name, unique per board, used for depends_on inside one batch. */
   alias?: string
   title: string
+  /** Optional lead-facing summary of the task, distinct from the goal. */
+  description?: string
   goal: string
   /** Paths, symbols or URLs. Never bulk inlined text. */
   context_refs: string[]
@@ -160,6 +176,8 @@ export interface Task {
   /** Worker session id. */
   session?: string
   result?: Result
+  /** Latest live update from the worker. Cleared when a new attempt starts. */
+  progress?: TaskProgress
   question?: Question
   waiting_reason?: WaitingReason
   verification?: VerificationState

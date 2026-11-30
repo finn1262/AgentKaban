@@ -55,6 +55,8 @@ export const definition = Plugin.define({
       "board.lease": "Lease",
       "board.attempt": "Attempt",
       "board.agent": "Agent",
+      "board.description": "Description",
+      "board.progress": "Doing now",
       "board.isolation": "Isolation",
       "board.criticalPath": "Critical path",
       "board.copy": "Copy",

@@ -120,6 +120,25 @@ describe("compileBrief", () => {
     expect([...positions].sort((a, b) => a - b)).toEqual(positions)
   })
 
+  it("renders the assigned agent and an optional task description", () => {
+    const brief = compileBrief({
+      board: makeBoard(),
+      task: makeTask({
+        agent: "general",
+        description: "  Implement the parser slice.  ",
+      }),
+      deps: [],
+    })
+
+    expect(brief).toContain("agent: general")
+    expect(brief).toContain("description: Implement the parser slice.")
+    expect(brief.indexOf("agent: general")).toBeLessThan(brief.indexOf("autonomy: assume"))
+    expect(brief.indexOf("description:")).toBeLessThan(brief.indexOf("goal:"))
+
+    const plain = compileBrief({ board: makeBoard(), task: makeTask({ description: undefined }), deps: [] })
+    expect(plain).not.toContain("description:")
+  })
+
   it("renders dependency digests and paths but never summaries", () => {
     const dep = makeTask({
       id: "T-2",

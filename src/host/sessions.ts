@@ -110,6 +110,15 @@ export class OpenCodeSessionHost implements SessionHost {
     return { id: info.id }
   }
 
+  async model(sessionID: string): Promise<ModelRef | undefined> {
+    const info = await this.call("model", sessionID, () => this.ctx.session.get({ sessionID }))
+    const model = (info as { model?: { id?: unknown; providerID?: unknown; variant?: unknown } } | undefined)?.model
+    if (!model || typeof model.id !== "string" || typeof model.providerID !== "string") return undefined
+    const mapped: ModelRef = { id: model.id, providerID: model.providerID }
+    if (typeof model.variant === "string" && model.variant) mapped.variant = model.variant
+    return mapped
+  }
+
   async prompt(input: { sessionID: string; text: string }): Promise<void> {
     await this.call("prompt", input.sessionID, () =>
       this.ctx.session.prompt({ sessionID: input.sessionID, text: input.text }),

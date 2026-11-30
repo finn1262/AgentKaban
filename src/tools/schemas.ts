@@ -30,6 +30,7 @@ type Schema = JsonSchema.JsonSchema
 /** Tool names owned by the lead session. */
 export const LEAD_TOOL_NAMES = [
   "kaban_delegate",
+  "kaban_agents",
   "kaban_await",
   "kaban_status",
   "kaban_get",
@@ -42,7 +43,13 @@ export const LEAD_TOOL_NAMES = [
 ] as const
 
 /** Tool names owned by a worker session holding a lease. */
-export const WORKER_TOOL_NAMES = ["kaban_note", "kaban_done", "kaban_ask", "kaban_block"] as const
+export const WORKER_TOOL_NAMES = [
+  "kaban_note",
+  "kaban_progress",
+  "kaban_done",
+  "kaban_ask",
+  "kaban_block",
+] as const
 
 export const TOOL_NAMES = [...LEAD_TOOL_NAMES, ...WORKER_TOOL_NAMES] as const
 
@@ -50,11 +57,12 @@ export type ToolName = (typeof TOOL_NAMES)[number]
 
 export type AwaitWaitFor = "any" | "all"
 export type AwaitInclude = "digests" | "status"
-export type GetField = "result" | "question" | "log_tail" | "verification" | "brief"
+export type GetField = "result" | "question" | "progress" | "log_tail" | "verification" | "brief"
 
 /** A task as the lead sends it to kaban_delegate. Defaults are filled by policy. */
 export interface DelegateTaskInput {
   title: string
+  description?: string
   goal: string
   alias?: string
   context_refs?: string[]
@@ -118,6 +126,7 @@ export interface AnswerInput {
 /** Fields the lead may patch before a task runs again. */
 export interface AmendPatch {
   title?: string
+  description?: string
   goal?: string
   context_refs?: string[]
   accept?: Check[]
@@ -169,6 +178,20 @@ export interface NoteInput {
   idempotency_key?: string
 }
 
+export interface ProgressInput {
+  /** At most 80 words: what this worker is doing now. */
+  summary: string
+  /** Optional short phase or next step. */
+  step?: string
+  /** Optional 0-100 completion estimate. */
+  percent?: number
+  idempotency_key?: string
+}
+
+export interface AgentsInput {
+  include_hidden?: boolean
+}
+
 export interface DoneInput {
   result: Result
   idempotency_key?: string
@@ -190,6 +213,7 @@ export interface BlockInput {
 
 export interface ToolInputMap {
   kaban_delegate: DelegateInput
+  kaban_agents: AgentsInput
   kaban_await: AwaitInput
   kaban_status: StatusInput
   kaban_get: GetInput
@@ -200,6 +224,7 @@ export interface ToolInputMap {
   kaban_cancel: CancelInput
   kaban_halt: HaltInput
   kaban_note: NoteInput
+  kaban_progress: ProgressInput
   kaban_done: DoneInput
   kaban_ask: AskInput
   kaban_block: BlockInput
@@ -334,7 +359,13 @@ const risk = {
 const delegateTask = {
   type: "object",
   properties: {
-    title: { type: "string", minLength: 1 },
+    title: { type: "string", minLength: 1, maxLength: 80 },
+    description: {
+      type: "string",
+      minLength: 1,
+      maxLength: 500,
+      description: "Short lead-facing summary of the task, distinct from the goal.",
+    },
     goal: { type: "string", minLength: 1 },
     alias: {
       type: "string",
@@ -480,7 +511,7 @@ export const getInput = {
       type: "array",
       items: {
         type: "string",
-        enum: ["result", "question", "log_tail", "verification", "brief"],
+        enum: ["result", "question", "progress", "log_tail", "verification", "brief"],
       },
       minItems: 1,
       uniqueItems: true,
@@ -526,7 +557,13 @@ const amendPatch = {
   type: "object",
   description: "Structural fields to change before the task runs again.",
   properties: {
-    title: { type: "string", minLength: 1 },
+    title: { type: "string", minLength: 1, maxLength: 80 },
+    description: {
+      type: "string",
+      minLength: 1,
+      maxLength: 500,
+      description: "Replacement short summary of the task.",
+    },
     goal: { type: "string", minLength: 1 },
     context_refs: {
       ...stringList,
@@ -617,6 +654,49 @@ export const haltInput = {
     keep_results: { type: "boolean", default: true },
     idempotency_key: idempotencyKey,
   },
+  additionalProperties: false,
+} as const satisfies Schema
+
+export const agentsInput = {
+  type: "object",
+  description:
+    "List the project's available agents with id, name, mode, model and description. Use this before delegating when agent choice matters.",
+  properties: {
+    include_hidden: {
+      type: "boolean",
+      default: false,
+      description: "Include hidden agents, which are normally omitted.",
+    },
+  },
+  additionalProperties: false,
+} as const satisfies Schema
+
+export const progressInput = {
+  type: "object",
+  description:
+    "Replace the live progress summary for the task leased to this worker. Use it after starting and at meaningful milestones so the lead and board show what is happening now.",
+  properties: {
+    summary: {
+      type: "string",
+      minLength: 1,
+      maxLength: 600,
+      description: "At most 80 words: what you are doing now.",
+    },
+    step: {
+      type: "string",
+      minLength: 1,
+      maxLength: 120,
+      description: "Optional short phase or next step, for example \"running tests\".",
+    },
+    percent: {
+      type: "integer",
+      minimum: 0,
+      maximum: 100,
+      description: "Optional 0-100 completion estimate.",
+    },
+    idempotency_key: idempotencyKey,
+  },
+  required: ["summary"],
   additionalProperties: false,
 } as const satisfies Schema
 
@@ -776,6 +856,7 @@ export const blockInput = {
 /** Tool name -> input schema, for registration and contract tests. */
 export const toolSchemas: Record<ToolName, Schema> = {
   kaban_delegate: delegateInput,
+  kaban_agents: agentsInput,
   kaban_await: awaitInput,
   kaban_status: statusInput,
   kaban_get: getInput,
@@ -786,6 +867,7 @@ export const toolSchemas: Record<ToolName, Schema> = {
   kaban_cancel: cancelInput,
   kaban_halt: haltInput,
   kaban_note: noteInput,
+  kaban_progress: progressInput,
   kaban_done: doneInput,
   kaban_ask: askInput,
   kaban_block: blockInput,
