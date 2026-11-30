@@ -120,11 +120,11 @@ const okSchema = object({ ok: boolean }, ["ok"])
 
 export const AgentKabanRpc = Rpc.define({
   id: "agentkaban.board",
-  // @ts-expect-error JSON-schema RPC definitions are accepted at runtime; host types expect Effect schemas
   methods: {
     boards: method(object({ directory: string }), object({ boards: array(summarySchema) }, ["boards"])),
     board: method(object({ boardID: string }, ["boardID"]), boardDetailSchema),
     task: method(object({ boardID: string, taskID: string }, ["boardID", "taskID"]), object({ task: taskSchema, events: array(eventSchema) }, ["task", "events"])),
+    // @ts-expect-error "events" is a valid method name at runtime; Definition reserves the key.
     events: method(
       object({ boardID: string, cursor: number, limit: number }, ["boardID"]),
       object({ events: array(eventSchema), next: number }, ["events"]),
