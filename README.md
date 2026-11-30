@@ -1,6 +1,6 @@
 # OpenKaban
 
-Agent-managed Kanban boards for **OpenCode Desktop**. Each project gets a plain-Markdown `.openkaban/` board. A planner turns intent into prioritized tasks, a dispatcher hands ready tasks to sub-agents, and anything an agent cannot decide lands in **Needs Review** instead of stalling the board.
+Agent-managed Kanban boards for **OpenCode Desktop** and **OpenCode Rune**. Each project gets a plain-Markdown `.openkaban/` board. A planner turns intent into prioritized tasks, a dispatcher hands ready tasks to sub-agents, and anything an agent cannot decide lands in **Needs Review** instead of stalling the board.
 
 > Status: v0.1, working prototype. The GUI plugin API is experimental; this plugin pins its behavior to the installed OpenCode version's SDK.
 
@@ -28,7 +28,7 @@ irm https://raw.githubusercontent.com/finn1262/openkaban/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/finn1262/openkaban/main/install.sh | bash
 ```
 
-Both clone into `~/.local/share/openkaban`, run `npm install`, build the GUI bundle, and register the plugin in the global `~/.config/opencode/opencode.json(c)`.
+Both clone into `~/.local/share/openkaban`, run `npm install`, build the GUI bundle, register the plugin in the global `~/.config/opencode/opencode.json(c)`, and — when OpenCode Rune is detected — install the Luau board into `%APPDATA%\rune-opencode\plugins\openkaban`.
 
 ### From a clone
 
@@ -47,16 +47,31 @@ node scripts/install.mjs --global             # default
 node scripts/install.mjs --project .          # project-local opencode.json(c)
 node scripts/install.mjs --global --no-build  # skip npm install/build checks
 node scripts/install.mjs --global --uninstall # remove the plugin entry
+node scripts/install.mjs --global --rune      # force-install the Rune Luau board
+node scripts/install.mjs --global --no-rune   # skip the Rune board
 ```
 
-Restart or reload OpenCode Desktop after installing. The plugin is loaded by the desktop app's background server, so the GUI appears in every window.
+Restart or reload OpenCode Desktop after installing.
 
-> **OpenCode Rune note:** the Luau plugins under `%APPDATA%\rune-opencode\plugins` are a separate system. OpenKaban is an OpenCode plugin loaded through `opencode.json(c)`. If you also use the older manual Kanban Luau plugin, disable one of them in **Settings > Extensions > Plugins** so the two boards do not compete.
+### OpenCode Rune
+
+Rune does **not** load the official `./gui-experimental` bundle. It uses its own Luau plugin system, so OpenKaban ships two frontends:
+
+- the OpenCode server plugin: tools, dispatcher, planner, file store, RPC;
+- a Rune Luau board in `rune-plugin/` that calls the same RPC.
+
+The installer copies the Luau board to:
+
+```text
+%APPDATA%\rune-opencode\plugins\openkaban
+```
+
+After a full restart, Rune shows **Enable plugin "OpenKaban"?** — click **Enable**. Then use the **OpenKaban** side-panel tab, the titlebar pill, or **OpenKaban: open board** in the command palette. If Rune was already running when you installed, also check **Settings → Extensions → Plugins → Reload**.
 
 ## Use
 
 1. Open a project and a session.
-2. Open the **Kanban** tab from the session side-panel **+** menu, the titlebar pill, or the command palette (**Open Kanban board**).
+2. Open the **OpenKaban** tab from the session side-panel **+** menu, the titlebar pill, or the command palette (**OpenKaban: open board**). On Rune, enable the Luau plugin first when prompted.
 3. If the board is not enabled yet, click **Enable OpenKaban for this project**. This creates `.openkaban/` with `config.yml`, `tasks/`, `activity/`, and a generated `.gitignore`.
 4. Type a task or a goal into the quick-add field. It lands in **Inbox**.
 5. Click **Triage inbox** (or let auto-triage run in Balanced/Autonomous). The planner creates and prioritizes tasks.
@@ -70,7 +85,7 @@ The selector in the board header lists projects known to the desktop app. The bo
 
 ### Settings
 
-**Settings > OpenKaban** edits autonomy, pause state, auto-triage, concurrency, creation rate, depth, attempt cap, daily budget, lease length, planner/worker agents, and labels that require sign-off.
+On the official desktop GUI, **Settings > OpenKaban** edits autonomy, pause state, auto-triage, concurrency, creation rate, depth, attempt cap, daily budget, lease length, planner/worker agents, and labels that require sign-off. The Rune board exposes Plan / Pause / + Task in the panel; its settings live in `.openkaban/config.yml`.
 
 ## Agent interface
 
@@ -154,6 +169,7 @@ The package ships three parts from one directory:
 - `.` -> `src/server/index.ts`: plugin entry, tools, RPC, dispatcher.
 - `./rpc` -> `src/rpc.ts`: typed RPC contract.
 - `./gui-experimental` -> `dist/gui-experimental.cjs`: Solid GUI bundle built by the OpenCode Vite preset.
+- `rune-plugin/`: the Rune Luau window half. It is copied to Rune’s plugin folder by the installer and calls the server RPC with `Server:RpcAsync`.
 
 ### Architecture
 
@@ -167,7 +183,9 @@ The store is the only writer. Every mutation goes through a per-project in-proce
 ## Known limitations (v0.1)
 
 - The engine runs only while OpenCode Desktop's background server is alive. Leases expire and work is recovered on the next start.
-- The GUI API is experimental. The plugin pins `@opencode/plugin` `2.4.x`; a future app release may need adapter changes.
+- The official desktop GUI API is experimental. The plugin pins `@opencode/plugin` `2.4.x`; a future app release may need adapter changes.
+- The Rune board needs Rune contract **1.15+** for `Server:RpcAsync`. Older Rune builds show the server tools but no Rune board.
+- The Rune board currently follows the routed session’s project. The official GUI has the project dropdown.
 - There is no Automations navigation slot; the board is a side-panel tab + titlebar pill + command. The host adapter keeps this movable.
 - Project switching reuses the desktop app's project list; a project that is not known to the app cannot be added from the panel.
 - Budget accounting is approximate: it sums child-session `cost` into `.cache/spend.json` and blocks new dispatches when the daily cap is reached. It does not interrupt an in-flight session.
@@ -178,7 +196,8 @@ The store is the only writer. Every mutation goes through a per-project in-proce
 ## Troubleshooting
 
 - **Plugin not listed:** check that the absolute path is in `~/.config/opencode/opencode.json(c)` and that `dist/gui-experimental.cjs` exists. Run `npm run build`.
-- **Kanban icon does nothing:** open a project session first; a side panel needs a session. The titlebar pill opens the board for the current session.
+- **Rune has no enable option:** Rune discovers Luau plugins from `%APPDATA%\rune-opencode\plugins`. Check that `plugins\openkaban\plugin.toml` exists, restart Rune fully, and look for the **Enable plugin "OpenKaban"?** prompt. The server plugin in `opencode.json` is separate and has no Rune toggle.
+- **OpenKaban icon does nothing:** open a project session first; a side panel needs a session. The titlebar pill opens the board for the current session.
 - **Worker tasks do not start:** check the planner/worker agent ids in Settings, the Pause switch, and the daily budget. Failed spawns raise a Needs Review failure card.
 - **Board missing after switching:** enable that project from the board header.
 - **Windows file lock:** close editors that hold exclusive locks; the store retries `EPERM`/`EBUSY` and quarantines genuinely unparseable files.

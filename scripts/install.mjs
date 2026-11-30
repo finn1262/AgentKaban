@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFile, mkdir, readFile, writeFile, access } from "node:fs/promises"
+import { copyFile, mkdir, readFile, rm, writeFile, access } from "node:fs/promises"
 import { constants } from "node:fs"
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
@@ -22,6 +22,8 @@ const value = (name) => {
 const uninstall = flag("--uninstall")
 const skipBuild = flag("--no-build")
 const project = value("--project")
+const forceRune = flag("--rune")
+const skipRune = flag("--no-rune")
 
 const exists = async (path) => {
   try {
@@ -45,6 +47,30 @@ const configPath = project
   : (await exists(join(configDir, "opencode.jsonc")))
     ? join(configDir, "opencode.jsonc")
     : join(configDir, "opencode.json")
+
+const runeRoot =
+  process.platform === "win32"
+    ? join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "rune-opencode")
+    : process.platform === "darwin"
+      ? join(homedir(), "Library", "Application Support", "rune-opencode")
+      : join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "rune-opencode")
+const runeTarget = join(runeRoot, "plugins", "openkaban")
+
+const installRune = async () => {
+  if (skipRune) return false
+  if (!forceRune && !(await exists(runeRoot))) return false
+  await mkdir(runeTarget, { recursive: true })
+  for (const name of ["plugin.toml", "init.luau", ".luaurc", "README.md"]) {
+    await copyFile(join(repoRoot, "rune-plugin", name), join(runeTarget, name))
+  }
+  return true
+}
+
+const removeRune = async () => {
+  if (!(await exists(runeTarget))) return false
+  await rm(runeTarget, { recursive: true, force: true })
+  return true
+}
 
 console.log("OpenKaban installer")
 console.log("  plugin: " + repoRoot)
@@ -114,10 +140,17 @@ if (await exists(configPath)) {
 }
 await writeFile(configPath, output.endsWith("\n") ? output : output + "\n", "utf8")
 
+const runeInstalled = uninstall ? await removeRune() : await installRune()
+
 if (uninstall) {
   console.log("\nRemoved OpenKaban from " + configPath + ".")
+  if (runeInstalled) console.log("Removed the OpenKaban plugin from " + runeTarget + ".")
 } else {
   console.log("\nInstalled OpenKaban in " + configPath + ".")
+  if (runeInstalled) {
+    console.log("Installed the Rune board in " + runeTarget + ".")
+    console.log("Restart Rune, then click Enable when it asks to enable plugin \"OpenKaban\".")
+  }
   console.log("Next: restart or reload OpenCode Desktop, then open a project.")
-  console.log("The Kanban tab appears in the session side panel; Settings > OpenKaban holds the controls.")
+  console.log("The OpenKaban tab appears in the session side panel or the command palette.")
 }
