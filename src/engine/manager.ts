@@ -90,7 +90,7 @@ interface Binding {
 }
 
 const isActive = (board: Board): boolean => board.status === "active"
-const isSettled = (task: Task): boolean => isTerminal(task.status) || task.status === "waiting_lead"
+const isSettledStatus = (status: Status): boolean => isTerminal(status) || status === "waiting_lead"
 
 function compareIDs(left: string, right: string): number {
   const a = Number(left.replace(/\D/g, ""))
@@ -672,7 +672,8 @@ export class KabanManager implements KabanManagerApi {
       }
 
       const lease = createLease(sessionID, this.now(), board.config.lease_ms)
-      const attempt = fresh.attempt + 1
+      // attempt counts started runs: retry bumps it before requeue, first dispatch starts at 1.
+      const attempt = fresh.attempt === 0 ? 1 : fresh.attempt
       const claimed = await this.appendStatus(runtime, fresh, "running", "engine", undefined, {
         session: sessionID,
         lease,
@@ -773,11 +774,12 @@ export class KabanManager implements KabanManagerApi {
       for (const task of Object.values(board.tasks)) if (!isTerminal(task.status)) selected.push(task)
     }
     const timeout_s = Math.min(MAX_AWAIT_S, Math.max(1, input.timeout_s ?? board.config.await_default_s))
-    const started = this.now()
+    // Await timeouts are wall-clock, not the injectable engine clock.
+    const started = Date.now()
     const selectedIDs = new Set(selected.map((task) => task.id))
     const isDone = (task: Task): boolean => {
       if (task.status === "waiting_lead") return true
-      return input.wait_for === "any" ? isSettled(task) : isTerminal(task.status)
+      return input.wait_for === "any" ? isSettledStatus(task.status) : isTerminal(task.status)
     }
     this.activeLeads.add(sessionID)
     try {
@@ -785,7 +787,7 @@ export class KabanManager implements KabanManagerApi {
         const current = runtime.store.state
         const items = [...selectedIDs].map((id) => current.tasks[id]).filter((task): task is Task => !!task)
         if (items.length === 0 || items.every(isDone)) break
-        if (this.now() - started >= timeout_s * 1000) break
+        if (Date.now() - started >= timeout_s * 1000) break
         await new Promise<void>((resolve) => {
           const set = this.waiters.get(sessionID) ?? new Set<() => void>()
           let settled = false
@@ -797,7 +799,7 @@ export class KabanManager implements KabanManagerApi {
           }
           set.add(wake)
           this.waiters.set(sessionID, set)
-          setTimeout(wake, Math.min(1_000, Math.max(50, timeout_s * 1000 - (this.now() - started))))
+          setTimeout(wake, Math.min(1_000, Math.max(50, timeout_s * 1000 - (Date.now() - started))))
         })
       }
     } finally {
@@ -814,7 +816,7 @@ export class KabanManager implements KabanManagerApi {
         return item
       })
     const waiting = items.filter((item) => !isTerminal(item.status as Status) && item.status !== "waiting_lead")
-    const timedOut = items.length > 0 && !items.every((item) => isSettled(item.status as Status))
+    const timedOut = items.length > 0 && !items.every((item) => isSettledStatus(item.status as Status))
     const lines = items.map((item) => {
       const bits = [item.status, item.id]
       if (item.digest) bits.push("digest: " + item.digest)
@@ -1381,7 +1383,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async summary(directory?: string): Promise<SummaryResult> {
-    const boards = await this.runtimes(directory)
+    const boards = await this.boards(directory)
     const result: SummaryResult = { boards: boards.length, running: 0, waitingLead: 0, done: 0, failed: 0 }
     for (const board of boards) {
       result.running += board.running
