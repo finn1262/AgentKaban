@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
@@ -8,6 +8,8 @@ let directory = ""
 let engine: OpenKabanEngine
 let created = 0
 let prompts: { sessionID: string; text: string }[] = []
+let extra: string[] = []
+let sessionLocations: Record<string, string> = {}
 
 function fakeContext() {
   return {
@@ -23,7 +25,12 @@ function fakeContext() {
         prompts.push({ sessionID: input.sessionID, text: input.text })
         return {}
       },
-      get: async () => ({ cost: 0 }),
+      get: async (input: { sessionID: string }) => ({
+        cost: 0,
+        location: sessionLocations[input.sessionID]
+          ? { project: { canonical: sessionLocations[input.sessionID] } }
+          : { directory },
+      }),
     },
     event: {
       subscribe: async function* () {
@@ -37,12 +44,15 @@ beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "openkaban-engine-"))
   created = 0
   prompts = []
+  sessionLocations = {}
   engine = new OpenKabanEngine(fakeContext() as never, async () => undefined)
 })
 
 afterEach(async () => {
   engine.dispose()
   await rm(directory, { recursive: true, force: true })
+  for (const path of extra) await rm(path, { recursive: true, force: true })
+  extra = []
 })
 
 const tick = () => (engine as unknown as { tick(): Promise<void> }).tick()
@@ -96,6 +106,50 @@ describe("dispatcher", () => {
     board = await engine.board(directory)
     expect(board.tasks[0].status).toBe("ready")
     expect(board.tasks[0].review?.answer).toBe("Postgres")
+  })
+
+  it("aggregates boards across projects", async () => {
+    const second = await mkdtemp(join(tmpdir(), "openkaban-engine-two-"))
+    extra.push(second)
+    await engine.enable(directory)
+    await engine.enable(second)
+    await engine.createFromRpc({ directory, title: "One" })
+    await engine.createFromRpc({ directory: second, title: "Two" })
+    await engine.updateConfigFromRpc({ directory, patch: { auto_triage: false } })
+    await engine.updateConfigFromRpc({ directory: second, patch: { auto_triage: false } })
+
+    const result = await engine.boardsFromRpc({ directories: [directory, second] })
+    expect(result.boards).toHaveLength(2)
+    expect(result.boards.flatMap((board) => board.tasks).map((task) => task.title).sort()).toEqual(["One", "Two"])
+  })
+
+  it("attaches and detaches files through RPC", async () => {
+    await engine.enable(directory)
+    await engine.updateConfigFromRpc({ directory, patch: { auto_triage: false } })
+    const task = await engine.createFromRpc({ directory, title: "Needs evidence" })
+    const source = join(directory, "spec.pdf")
+    await writeFile(source, "pdf bytes", "utf8")
+    const attached = await engine.attachFromRpc({ directory, id: task.id, path: source })
+    expect(attached.attachment.name).toBe("spec.pdf")
+    const board = await engine.board(directory)
+    expect(board.tasks[0].attachments).toHaveLength(1)
+    await engine.detachFromRpc({ directory, id: task.id, path: attached.attachment.path })
+    expect((await engine.board(directory)).tasks[0].attachments).toHaveLength(0)
+  })
+
+  it("routes agent tools to the calling session's project", async () => {
+    const second = await mkdtemp(join(tmpdir(), "openkaban-engine-tools-"))
+    extra.push(second)
+    await engine.enable(directory)
+    await engine.enable(second)
+    await engine.updateConfigFromRpc({ directory, patch: { auto_triage: false } })
+    await engine.updateConfigFromRpc({ directory: second, patch: { auto_triage: false } })
+    await engine.createFromRpc({ directory, title: "First project task" })
+    await engine.createFromRpc({ directory: second, title: "Second project task" })
+
+    sessionLocations.ses_second = second
+    const listed = await engine.toolList({}, { sessionID: "ses_second", agent: "build" })
+    expect(listed.map((task) => task.title)).toEqual(["Second project task"])
   })
 
   it("enforces the creation rate limit for agents", async () => {

@@ -33,6 +33,12 @@ export function serializeTask(task: Task): string {
     depends_on: task.depends_on,
     touches: task.touches,
     labels: task.labels,
+    attachments: task.attachments.map((file) => ({
+      name: file.name,
+      path: file.path,
+      size: file.size ?? null,
+      mime: file.mime ?? null,
+    })),
     risk: task.risk,
     revision: task.revision,
     lease: task.lease ?? null,

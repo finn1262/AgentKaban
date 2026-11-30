@@ -30,7 +30,13 @@ export async function registerTools(ctx: Plugin.Context, engine: OpenKabanEngine
       description:
         "List OpenKaban tasks for the current project. Filter by status, label or assignee. Read this before planning or triaging.",
       input: object({ status, label: string, assignee: string }),
-      execute: async (input) => content(await engine.toolList(input as never)),
+      execute: async (input, context) =>
+        content(
+          await engine.toolList(input as never, {
+            sessionID: String(context.sessionID),
+            agent: String(context.agent),
+          }),
+        ),
     })
 
     editor.add({
@@ -50,7 +56,7 @@ export async function registerTools(ctx: Plugin.Context, engine: OpenKabanEngine
     editor.add({
       name: "openkaban_create",
       description:
-        "Planner only. Create a new task in Inbox. Include acceptance criteria under ## Goal in the body. The dispatcher or planner promotes it to ready.",
+        "Planner only. Create a new task in Inbox. Include acceptance criteria under ## Goal in the body. Add project-relative file paths in attachments to copy them into the task. The dispatcher or planner promotes it to ready.",
       input: object({
         title: string,
         body: string,
@@ -62,6 +68,7 @@ export async function registerTools(ctx: Plugin.Context, engine: OpenKabanEngine
         risk,
         assignee: string,
         kind: { type: "string", enum: ["task", "goal"] },
+        attachments: strings,
       }, ["title"]),
       execute: async (input, context) =>
         content(

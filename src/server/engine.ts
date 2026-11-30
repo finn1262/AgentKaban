@@ -1,11 +1,21 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises"
-import { basename, join, resolve } from "node:path"
+import { basename, join, relative, resolve } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { BoardStore, StaleRevisionError } from "../core/store"
 import { scaffold } from "../core/scaffold"
 import { depthOf, TransitionError } from "../core/state"
 import { DEFAULT_CONFIG, normalizeConfig } from "../core/config"
-import { emptyCounts, type BoardConfig, type BoardSnapshot, type Priority, type Status, type Task } from "../core/types"
+import {
+  emptyCounts,
+  type AttachmentSource,
+  type BoardConfig,
+  type BoardSnapshot,
+  type Kind,
+  type Priority,
+  type Risk,
+  type Status,
+  type Task,
+} from "../core/types"
 import { goalOf } from "../core/frontmatter"
 import { overlapsAny } from "../core/glob"
 
@@ -100,6 +110,22 @@ export class OpenKabanEngine {
     return store.snapshot(tasks, errors, config)
   }
 
+  async boardsFromRpc(input: { directories: string[] }): Promise<{ boards: BoardSnapshot[] }> {
+    const directories = [...new Set((input.directories ?? []).map((value) => resolve(String(value))))].slice(
+      0,
+      MAX_DIRECTORIES,
+    )
+    const boards: BoardSnapshot[] = []
+    for (const dir of directories) {
+      this.known.add(dir)
+      const store = this.store(dir)
+      if (!(await store.exists())) continue
+      boards.push(await this.board(dir))
+    }
+    boards.sort((a, b) => a.name.localeCompare(b.name))
+    return { boards }
+  }
+
   async enable(rawDirectory: string): Promise<BoardSnapshot> {
     const dir = this.directory(rawDirectory, true)
     await scaffold(dir)
@@ -112,6 +138,7 @@ export class OpenKabanEngine {
     const unique = [...new Set(directories.map((value) => resolve(String(value))))].slice(0, MAX_DIRECTORIES)
     const result = []
     for (const dir of unique) {
+      this.known.add(dir)
       const store = this.store(dir)
       if (!(await store.exists())) {
         result.push({
@@ -162,8 +189,13 @@ export class OpenKabanEngine {
     title: string
     body?: string
     priority?: Priority
+    kind?: Kind
+    risk?: Risk
+    assignee?: string
     labels?: string[]
     touches?: string[]
+    depends_on?: string[]
+    attachments?: AttachmentSource[]
   }) {
     const dir = this.directory(input.directory, true)
     const store = this.store(dir)
@@ -173,8 +205,16 @@ export class OpenKabanEngine {
         title: input.title,
         body: input.body,
         priority: input.priority,
+        kind: input.kind,
+        risk: input.risk,
+        assignee: input.assignee,
         labels: input.labels,
         touches: input.touches,
+        depends_on: input.depends_on?.map((id) => id.toUpperCase()),
+        attachments: (input.attachments ?? []).map((file) => ({
+          path: resolve(dir, file.path),
+          name: file.name,
+        })),
         created_by: "user",
       },
       "user",
@@ -182,6 +222,39 @@ export class OpenKabanEngine {
     )
     await this.emit(dir, "created")
     return { id: task.id, revision: task.revision }
+  }
+
+  async attachFromRpc(input: {
+    directory: string
+    id: string
+    path: string
+    name?: string
+    revision?: number
+  }) {
+    const dir = this.directory(input.directory, true)
+    const store = this.store(dir)
+    const task = await store.attach(
+      input.id,
+      { path: resolve(dir, input.path), name: input.name },
+      "user",
+      "user",
+      input.revision,
+    )
+    await this.emit(dir, "attached")
+    return { attachment: task.attachments[task.attachments.length - 1], revision: task.revision }
+  }
+
+  async detachFromRpc(input: {
+    directory: string
+    id: string
+    path: string
+    revision?: number
+  }) {
+    const dir = this.directory(input.directory, true)
+    const store = this.store(dir)
+    const task = await store.detach(input.id, input.path, "user", "user", input.revision)
+    await this.emit(dir, "detached")
+    return { ok: true, revision: task.revision }
   }
 
   async updateFromRpc(input: {
@@ -202,6 +275,8 @@ export class OpenKabanEngine {
   private applyHumanPatch(task: Task, patch: Record<string, unknown>): void {
     if (typeof patch.title === "string" && patch.title.trim()) task.title = patch.title.trim()
     if (typeof patch.body === "string") task.body = patch.body
+    if (patch.kind === "task" || patch.kind === "goal") task.kind = patch.kind
+    if (typeof patch.parent === "string") task.parent = patch.parent ? patch.parent.toUpperCase() : undefined
     if (typeof patch.priority === "number" && [0, 1, 2, 3].includes(patch.priority)) {
       task.priority = patch.priority as Priority
       task.priority_locked = true
@@ -218,7 +293,7 @@ export class OpenKabanEngine {
 
   async moveFromRpc(input: { directory: string; id: string; status: Status; revision?: number }) {
     const dir = this.directory(input.directory, true)
-    const allowed: Status[] = ["inbox", "ready", "needs_review", "blocked", "done", "cancelled"]
+    const allowed: Status[] = ["inbox", "ready", "blocked", "done", "cancelled"]
     if (!allowed.includes(input.status)) throw new Error("The user cannot move a task to " + input.status)
     if (input.status === "in_progress") throw new Error("Only the dispatcher can start a task")
     const store = this.store(dir)
@@ -312,6 +387,7 @@ export class OpenKabanEngine {
       depends_on: task.depends_on,
       touches: task.touches,
       labels: task.labels,
+      attachments: task.attachments,
       risk: task.risk,
       revision: task.revision,
       lease: task.lease,
@@ -328,15 +404,36 @@ export class OpenKabanEngine {
   // Agent tools
   // ---------------------------------------------------------------------------
 
-  private async listBase(): Promise<Task[]> {
-    const store = this.store(this.base)
+  private async callerBoard(caller: Caller): Promise<{ store: BoardStore; directory: string }> {
+    let directory = this.sessionDir.get(caller.sessionID)
+    if (!directory) {
+      try {
+        const info = (await this.ctx.session.get({ sessionID: caller.sessionID as never })) as {
+          location?: { directory?: string; project?: { canonical?: string } }
+        }
+        directory = info.location?.project?.canonical ?? info.location?.directory
+      } catch {
+        /* fall back to the plugin's project */
+      }
+    }
+    const resolved = resolve(String(directory || this.base))
+    const store = this.store(resolved)
     if (!(await store.exists())) throw new Error("OpenKaban is not enabled for this project")
-    return (await store.listTasks()).tasks
+    this.sessionDir.set(caller.sessionID, resolved)
+    return { store, directory: resolved }
+  }
+
+  private insideProject(directory: string, path: string): string {
+    const target = resolve(directory, path)
+    const relativePath = relative(directory, target)
+    if (relativePath.startsWith("..") || resolve(directory, relativePath).toLowerCase() !== target.toLowerCase()) {
+      throw new Error("Files must be inside the project directory")
+    }
+    return target
   }
 
   private async findOwned(id: string | undefined, caller: Caller): Promise<{ task: Task; store: BoardStore }> {
-    const store = this.store(this.base)
-    if (!(await store.exists())) throw new Error("OpenKaban is not enabled for this project")
+    const { store } = await this.callerBoard(caller)
     const tasks = (await store.listTasks()).tasks
     const task = id
       ? tasks.find((value) => value.id === id.toUpperCase())
@@ -352,8 +449,9 @@ export class OpenKabanEngine {
     return { task, store }
   }
 
-  async toolList(args: { status?: string; label?: string; assignee?: string }) {
-    const tasks = await this.listBase()
+  async toolList(args: { status?: string; label?: string; assignee?: string }, caller: Caller) {
+    const { store: callerStore } = await this.callerBoard(caller)
+    const tasks = (await callerStore.listTasks()).tasks
     const filtered = tasks.filter((task) => {
       if (args.status && task.status !== args.status) return false
       if (args.label && !task.labels.includes(args.label)) return false
@@ -369,6 +467,7 @@ export class OpenKabanEngine {
       labels: task.labels,
       depends_on: task.depends_on,
       revision: task.revision,
+      attachments: task.attachments.map((file) => file.name),
       goal: goalOf(task.body).slice(0, 500),
     }))
   }
@@ -391,6 +490,7 @@ export class OpenKabanEngine {
       revision: task.revision,
       review: task.review,
       lease: task.lease,
+      attachments: task.attachments,
       body: task.body,
     }
   }
@@ -407,10 +507,11 @@ export class OpenKabanEngine {
       risk?: "normal" | "high"
       assignee?: string
       kind?: "task" | "goal"
+      attachments?: string[]
     },
     caller: Caller,
   ) {
-    const store = this.store(this.base)
+    const { store, directory } = await this.callerBoard(caller)
     await store.ensure()
     const config = await store.loadConfig()
     const tasks = (await store.listTasks()).tasks
@@ -451,12 +552,13 @@ export class OpenKabanEngine {
         risk: args.risk,
         assignee: args.assignee,
         kind: args.kind,
+        attachments: (args.attachments ?? []).map((path) => ({ path: this.insideProject(directory, path) })),
         created_by: "agent:" + caller.agent,
       },
       "planner",
       "agent:" + caller.agent,
     )
-    await this.emit(this.base, "created")
+    await this.emit(directory, "created")
     return { id: outcome.id, status: outcome.status, revision: outcome.revision }
   }
 
@@ -476,7 +578,7 @@ export class OpenKabanEngine {
     },
     caller: Caller,
   ) {
-    const store = this.store(this.base)
+    const { store, directory } = await this.callerBoard(caller)
     const tasks = (await store.listTasks()).tasks
     const task = tasks.find((value) => value.id === args.id.toUpperCase())
     if (!task) throw new Error("Task " + args.id + " not found")
@@ -509,7 +611,7 @@ export class OpenKabanEngine {
       if (args.labels) value.labels = args.labels
       if (args.risk) value.risk = args.risk
     })
-    await this.emit(this.base, "updated")
+    await this.emit(directory, "updated")
     return { id: updated.id, status: updated.status, revision: updated.revision }
   }
 
@@ -549,7 +651,7 @@ export class OpenKabanEngine {
       }
       value.body = value.body.trimEnd() + "\n\n## Question\n" + args.question.trim() + "\n"
     })
-    await this.emit(this.base, "asked")
+    await this.emit(store.directory, "asked")
     return { id: updated.id, status: updated.status, proceed_after: proceed }
   }
 
@@ -558,7 +660,7 @@ export class OpenKabanEngine {
     const config = await store.loadConfig()
     const signoff = this.needsSignoff(task, config)
     const updated = await store.complete(task.id, args.result, "worker", "agent:" + caller.agent, signoff)
-    await this.emit(this.base, "completed")
+    await this.emit(store.directory, "completed")
     return { id: updated.id, status: updated.status, signoff }
   }
 
@@ -578,14 +680,14 @@ export class OpenKabanEngine {
       if (args.depends_on) value.depends_on = args.depends_on.map((id) => id.toUpperCase())
       value.body = value.body.trimEnd() + "\n\n## Blocked\n" + args.reason.trim() + "\n"
     })
-    await this.emit(this.base, "blocked")
+    await this.emit(store.directory, "blocked")
     return { id: updated.id, status: updated.status }
   }
 
   async toolComment(args: { id?: string; text: string }, caller: Caller) {
     const { task, store } = await this.findOwned(args.id, caller)
     const updated = await store.comment(task.id, args.text, "agent:" + caller.agent)
-    await this.emit(this.base, "commented")
+    await this.emit(store.directory, "commented")
     return { id: updated.id }
   }
 
@@ -831,7 +933,7 @@ export class OpenKabanEngine {
           value.lease.expires = now() + config.lease_minutes * 60_000
         }
       })
-      const brief = this.brief(claimed, config, (await store.listTasks()).tasks)
+      const brief = this.brief(claimed, config, (await store.listTasks()).tasks, dir)
       try {
         await this.ctx.session.prompt({ sessionID: sessionID as never, text: brief })
       } catch (error) {
@@ -845,7 +947,7 @@ export class OpenKabanEngine {
     }
   }
 
-  private brief(task: Task, config: BoardConfig, all: Task[]): string {
+  private brief(task: Task, config: BoardConfig, all: Task[], dir: string): string {
     const deps = task.depends_on
       .map((id) => all.find((value) => value.id === id))
       .filter((value): value is Task => !!value)
@@ -857,13 +959,20 @@ export class OpenKabanEngine {
     return [
       "# OpenKaban task " + task.id,
       "",
-      "Project: " + this.base,
+      "Project: " + dir,
       "Title: " + task.title,
       "Priority: " + priorityName[task.priority],
       "Risk: " + task.risk,
       "Depends on: " + (task.depends_on.join(", ") || "nothing"),
       "Files you may touch: " + (task.touches.join(", ") || "no restriction declared - stay minimal"),
       "Labels: " + (task.labels.join(", ") || "none"),
+      "",
+      "## Attached files",
+      task.attachments.length
+        ? task.attachments
+            .map((file) => "- " + file.name + " -> " + join(dir, file.path) + (file.mime ? " (" + file.mime + ")" : ""))
+            .join("\n")
+        : "(none)",
       "",
       "## Task body",
       goalOf(task.body).slice(0, 6000),

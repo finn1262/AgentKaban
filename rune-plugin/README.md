@@ -4,6 +4,12 @@ This is the Rune window half of OpenKaban. It renders the board and calls the
 OpenKaban server plugin over RPC (`openkaban.board`). The server plugin must be
 registered in `opencode.json(c)` as well; the installer does both.
 
+The board opens on **All projects**, merges tasks across the enabled boards
+found in the app's sessions, and remembers its selected project scope. Cards in
+All-projects mode carry the project name, and task moves keep the card's own
+project. The Rune task dialog is still title-only; use the desktop GUI for the
+rich composer and file attachments.
+
 Install into:
 
 ```text

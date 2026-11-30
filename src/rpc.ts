@@ -25,6 +25,18 @@ const optional = (properties: Record<string, Json>, required: string[] = []): Js
 
 const array = (items: Json): Json => ({ type: "array", items })
 
+const attachmentSchema = optional({
+  name: string,
+  path: string,
+  size: number,
+  mime: string,
+}, ["name", "path"])
+
+const attachmentSourceSchema = object({
+  path: string,
+  name: string,
+}, ["path"])
+
 const reviewSchema = object({
   kind: { type: "string", enum: ["question", "approval", "signoff", "failure"] },
   question: string,
@@ -59,6 +71,7 @@ const taskSchema = optional({
   depends_on: strings,
   touches: strings,
   labels: strings,
+  attachments: array(attachmentSchema),
   risk: { type: "string", enum: ["normal", "high"] },
   revision: number,
   lease: leaseSchema,
@@ -70,7 +83,7 @@ const taskSchema = optional({
   file: string,
   goal: string,
   result: string,
-}, ["id", "title", "status", "priority", "priority_locked", "kind", "created_by", "depends_on", "touches", "labels", "risk", "revision", "created", "updated", "body", "file", "goal"])
+}, ["id", "title", "status", "priority", "priority_locked", "kind", "created_by", "depends_on", "touches", "labels", "attachments", "risk", "revision", "created", "updated", "body", "file", "goal"])
 
 const countsSchema = object({
   inbox: number,
@@ -144,7 +157,9 @@ const taskPatchSchema = optional({
   title: string,
   priority: { type: "number", enum: [0, 1, 2, 3] },
   priority_locked: boolean,
+  kind: { type: "string", enum: ["task", "goal"] },
   assignee: string,
+  parent: string,
   touches: strings,
   labels: strings,
   depends_on: strings,
@@ -157,6 +172,7 @@ export const OpenKabanRpc = Rpc.define({
   methods: {
     projects: method(object({ directories: strings }), object({ projects: array(projectSchema) })),
     board: method(directoryInput, boardSchema),
+    boards: method(object({ directories: strings }), object({ boards: array(boardSchema) })),
     task: method(object({ directory: string, id: string }), object({ task: taskSchema })),
     create: method(
       optional({
@@ -164,8 +180,13 @@ export const OpenKabanRpc = Rpc.define({
         title: string,
         body: string,
         priority: { type: "number", enum: [0, 1, 2, 3] },
+        kind: { type: "string", enum: ["task", "goal"] },
+        risk: { type: "string", enum: ["normal", "high"] },
+        assignee: string,
         labels: strings,
         touches: strings,
+        depends_on: strings,
+        attachments: array(attachmentSourceSchema),
       }, ["directory", "title"]),
       object({ id: string, revision: number }),
     ),
@@ -176,6 +197,14 @@ export const OpenKabanRpc = Rpc.define({
     move: method(
       optional({ directory: string, id: string, status: string, revision: number }, ["directory", "id", "status"]),
       object({ ok: boolean }),
+    ),
+    attach: method(
+      object({ directory: string, id: string, path: string, name: string, revision: number }, ["directory", "id", "path"]),
+      object({ attachment: attachmentSchema, revision: number }),
+    ),
+    detach: method(
+      object({ directory: string, id: string, path: string, revision: number }, ["directory", "id", "path"]),
+      object({ ok: boolean, revision: number }),
     ),
     answer: method(object({ directory: string, id: string, answer: string }), object({ ok: boolean })),
     comment: method(object({ directory: string, id: string, text: string }), object({ ok: boolean })),
@@ -212,6 +241,12 @@ export interface TaskView {
   risk: "normal" | "high"
   revision: number
   lease?: { session: string; expires: number; attempt: number; nudged?: boolean; started?: string }
+  attachments: {
+    name: string
+    path: string
+    size?: number
+    mime?: string
+  }[]
   review?: {
     kind: "question" | "approval" | "signoff" | "failure"
     question: string
@@ -257,14 +292,20 @@ export interface ProjectView {
 export type BoardRpcClient = {
   projects(input: { directories: string[] }): Promise<{ projects: ProjectView[] }>
   board(input: { directory: string }): Promise<BoardView>
+  boards(input: { directories: string[] }): Promise<{ boards: BoardView[] }>
   task(input: { directory: string; id: string }): Promise<{ task: TaskView }>
   create(input: {
     directory: string
     title: string
     body?: string
     priority?: Priority
+    kind?: "task" | "goal"
+    risk?: "normal" | "high"
+    assignee?: string
     labels?: string[]
     touches?: string[]
+    depends_on?: string[]
+    attachments?: { path: string; name?: string }[]
   }): Promise<{ id: string; revision: number }>
   update(input: {
     directory: string
@@ -273,6 +314,8 @@ export type BoardRpcClient = {
     patch: Record<string, unknown>
   }): Promise<{ ok: boolean; revision: number }>
   move(input: { directory: string; id: string; status: Status; revision?: number }): Promise<{ ok: boolean }>
+  attach(input: { directory: string; id: string; path: string; name?: string; revision?: number }): Promise<{ attachment: TaskView["attachments"][number]; revision: number }>
+  detach(input: { directory: string; id: string; path: string; revision?: number }): Promise<{ ok: boolean; revision: number }>
   answer(input: { directory: string; id: string; answer: string }): Promise<{ ok: boolean }>
   comment(input: { directory: string; id: string; text: string }): Promise<{ ok: boolean }>
   run(input: { directory: string; id: string }): Promise<{ ok: boolean }>

@@ -37,6 +37,18 @@ export interface Lease {
   started?: string
 }
 
+export interface Attachment {
+  name: string
+  path: string
+  size?: number
+  mime?: string
+}
+
+export interface AttachmentSource {
+  path: string
+  name?: string
+}
+
 export interface Task {
   id: string
   title: string
@@ -50,6 +62,7 @@ export interface Task {
   depends_on: string[]
   touches: string[]
   labels: string[]
+  attachments: Attachment[]
   risk: Risk
   revision: number
   lease?: Lease
@@ -120,6 +133,7 @@ export interface CreateTaskInput {
   depends_on?: string[]
   touches?: string[]
   labels?: string[]
+  attachments?: AttachmentSource[]
   risk?: Risk
   assignee?: string
   created_by?: string
