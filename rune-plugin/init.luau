@@ -12,7 +12,7 @@ local DRAG_GROUP = "openkaban.cards"
 type Column = { id: string, title: string, border: string?, fill: string? }
 
 local COLUMNS: { Column } = {
-    { id = "needs_review", title = "Needs Review", border = "status-warning", fill = "status-warning-bg" },
+    { id = "needs_review", title = "Needs Review", border = "status-warning" },
     { id = "inbox", title = "Inbox" },
     { id = "ready", title = "Ready" },
     { id = "in_progress", title = "In Progress" },
@@ -243,7 +243,7 @@ return plugin.defineWindow(function(ctx)
     local function columnNode(view: any, directory: string, column: any, items: { any }): any
         local children: { any } = {
             ui.row({ w = "full", justify = "between", gap = 6 }, {
-                ui.text(column.title, { size = 12, weight = "semibold" }),
+                ui.text(column.title, { size = 12, weight = "semibold", color = column.border or "text-base" }),
                 ui.text(tostring(#items), { size = 11, color = "text-weak" }),
             }),
         }
@@ -479,26 +479,39 @@ return plugin.defineWindow(function(ctx)
     ctx:AddSlot({
         id = "sidebar",
         at = "sidebar.section",
-        order = 10,
+        order = 0,
         render = function(view, props)
             local directory = props.directory
             if directory == nil or directory == "" then directory = routedDirectory() end
             if directory ~= "" then ensure(directory) end
             local count = needsFor(directory)
-            local label = if count > 0 then "OpenKaban · " .. tostring(count) .. " need you" else "OpenKaban"
-            return ui.col({ w = "full", gap = 2, py = 4 }, {
-                ui.text("OPENKABAN", { size = 9, weight = "semibold", color = "text-weaker", px = 8 }),
-                ui.button({
-                    text = label,
-                    icon = "task",
-                    variant = "ghost",
-                    w = "full",
-                    onPress = view:Handler(function()
-                        local session = Sessions:Routed()
-                        if session then Layout:TogglePanel("board") end
-                    end),
-                }),
-            })
+            local children: { any } = {
+                ui.icon("task", { size = 14, color = "icon-weak" }),
+                ui.text("OpenKaban", { size = 12, weight = "medium", color = "text-chrome" }),
+            }
+            if count > 0 then
+                table.insert(children, ui.spacer())
+                table.insert(children, ui.pill({ text = tostring(count), tone = "warning" }))
+            end
+            return ui.row({
+                key = "openkaban-sidebar",
+                w = "full",
+                h = 28,
+                gap = 8,
+                px = 8,
+                radius = 6,
+                align = "center",
+                hover = "surface-hover",
+                cursor = "pointer",
+                onPress = view:Handler(function()
+                    local session = Sessions:Routed()
+                    if session then
+                        Layout:OpenPanel("board")
+                    else
+                        Toast:Info("OpenKaban", "Open a project session first.")
+                    end
+                end),
+            }, children)
         end,
     })
 
@@ -514,7 +527,7 @@ return plugin.defineWindow(function(ctx)
         end,
         run = function()
             local session = Sessions:Routed()
-            if session then Layout:TogglePanel("board") end
+            if session then Layout:OpenPanel("board") end
         end,
     })
 
@@ -527,7 +540,7 @@ return plugin.defineWindow(function(ctx)
         bind = "mod+shift+o",
         requiresSession = true,
         run = function()
-            Layout:TogglePanel("board")
+            Layout:OpenPanel("board")
         end,
     })
 
