@@ -243,21 +243,21 @@ return plugin.defineWindow(function(ctx)
     local function columnNode(view: any, directory: string, column: any, items: { any }): any
         local children: { any } = {
             ui.row({ w = "full", justify = "between", gap = 6 }, {
-                ui.text(column.title, { size = 12, weight = "semibold", color = column.border or "text-base" }),
-                ui.text(tostring(#items), { size = 11, color = "text-weak" }),
+                ui.text(column.title, { size = 10, weight = "semibold", wrap = true, color = column.border or "text-base" }),
+                ui.text(tostring(#items), { size = 10, color = "text-weak" }),
             }),
         }
         for _, task in items do
             local cardChildren: { any } = {
                 ui.row({ w = "full", justify = "between", gap = 4 }, {
-                    ui.text(tostring(task.id), { size = 10, color = "text-weak", mono = true }),
+                    ui.text(tostring(task.id), { size = 9, color = "text-weak", mono = true }),
                     ui.text("P" .. tostring(task.priority), {
-                        size = 10,
+                        size = 9,
                         weight = "medium",
                         color = priorityColor(task.priority or 2),
                     }),
                 }),
-                ui.text(tostring(task.title), { size = 12, weight = "medium", wrap = true }),
+                ui.text(tostring(task.title), { size = 11, weight = "medium", wrap = true }),
             }
             if task.status == "needs_review" and task.review and task.review.question then
                 table.insert(cardChildren, ui.text(tostring(task.review.question), {
@@ -345,13 +345,17 @@ return plugin.defineWindow(function(ctx)
         end
 
         local node = ui.col({
-            w = 168,
-            minH = 120,
-            gap = 6,
-            pad = 8,
+            w = 120,
+            minW = 112,
+            maxW = 190,
+            minH = 0,
+            grow = 1,
+            gap = 5,
+            pad = 6,
             fill = column.fill or "surface-1",
             border = column.border or "surface-3",
             radius = 8,
+            scrollY = true,
         }, children)
 
         if ui.dropZone then
@@ -412,12 +416,10 @@ return plugin.defineWindow(function(ctx)
             table.insert(columns, columnNode(view, directory, column, items))
         end
 
-        return ui.col({ w = "full", h = "full", gap = 8, pad = 10, fill = "bg-base" }, {
+        return ui.col({ w = "full", h = "full", gap = 7, pad = 8, fill = "bg-base" }, {
             header,
             stats,
-            ui.col({ w = "full", grow = 1, minH = 0, scrollY = true }, {
-                ui.row({ w = "full", gap = 8, wrap = true, align = "start" }, columns),
-            }),
+            ui.row({ w = "full", grow = 1, minH = 0, gap = 6, scrollX = true }, columns),
         })
     end
 
