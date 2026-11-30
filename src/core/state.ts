@@ -1,93 +1,70 @@
-import type { Actor, Status, Task } from "./types"
+import type { Actor, Status } from "./types"
 
-const ALLOWED: Record<Status, Partial<Record<Status, Actor[]>>> = {
-  inbox: {
-    ready: ["planner", "user"],
-    done: ["user"],
-    cancelled: ["planner", "user"],
+/**
+ * Actor-aware state machine. The engine is the only actor allowed to start or finish work:
+ * workers submit intentions through kaban_done / kaban_ask / kaban_block, and the engine
+ * performs the transition after its gate passes.
+ */
+const TRANSITIONS: Record<Status, Partial<Record<Status, readonly Actor[]>>> = {
+  pending: {
+    ready: ["engine"],
+    waiting_lead: ["engine"], // dependency failed; the lead must decide
+    cancelled: ["lead", "engine"],
   },
   ready: {
-    in_progress: ["dispatcher"],
-    needs_review: ["planner", "user"],
-    blocked: ["planner", "user"],
-    done: ["user"],
-    cancelled: ["planner", "user"],
+    running: ["engine"],
+    cancelled: ["lead", "engine"],
   },
-  in_progress: {
-    done: ["worker", "system"],
-    ready: ["system"],
-    needs_review: ["worker", "dispatcher", "system"],
-    blocked: ["worker", "dispatcher"],
-    cancelled: ["user"],
+  running: {
+    done: ["engine"],
+    waiting_lead: ["worker", "engine"],
+    failed: ["engine"],
+    cancelled: ["lead", "engine"],
   },
-  needs_review: {
-    ready: ["user", "system"],
-    in_progress: ["user"],
-    done: ["user", "system"],
-    blocked: ["user"],
-    cancelled: ["user", "planner"],
+  waiting_lead: {
+    ready: ["lead"],
+    failed: ["lead", "engine"],
+    cancelled: ["lead", "engine"],
   },
-  blocked: {
-    ready: ["user", "planner", "system"],
-    done: ["user"],
-    cancelled: ["user", "planner"],
-  },
-  done: {
-    ready: ["user"],
-    cancelled: ["user"],
+  done: {},
+  failed: {
+    ready: ["lead"],
+    cancelled: ["lead", "engine"],
   },
   cancelled: {
-    ready: ["user"],
-    inbox: ["user"],
-    done: ["user"],
+    ready: ["lead"],
   },
 }
 
 export class TransitionError extends Error {
+  readonly from: Status
+  readonly to: Status
+  readonly actor: Actor
   constructor(from: Status, to: Status, actor: Actor) {
     super("Illegal transition " + from + " -> " + to + " for " + actor)
     this.name = "TransitionError"
+    this.from = from
+    this.to = to
+    this.actor = actor
   }
 }
 
 export function canTransition(from: Status, to: Status, actor: Actor): boolean {
-  if (from === to) return true
-  return (ALLOWED[from]?.[to] ?? []).includes(actor)
+  if (from === to) return false
+  return (TRANSITIONS[from][to] ?? []).includes(actor)
 }
 
 export function assertTransition(from: Status, to: Status, actor: Actor): void {
   if (!canTransition(from, to, actor)) throw new TransitionError(from, to, actor)
 }
 
-export function findCycle(tasks: Task[], id: string, dependsOn: string[]): string[] | undefined {
-  const byId = new Map(tasks.map((task) => [task.id, task]))
-  const walk = (current: string, stack: string[]): string[] | undefined => {
-    if (current === id) return [...stack, current]
-    const task = byId.get(current)
-    if (!task) return undefined
-    if (stack.includes(current)) return undefined
-    for (const dep of task.depends_on) {
-      const found = walk(dep, [...stack, current])
-      if (found) return found
-    }
-    return undefined
-  }
-  for (const dep of dependsOn) {
-    const found = walk(dep, [id])
-    if (found) return found
-  }
-  return undefined
+/** Statuses a lead may request through kaban_cancel. */
+export function canCancel(status: Status): boolean {
+  return !["done", "failed", "cancelled"].includes(status)
 }
 
-export function depthOf(tasks: Task[], id: string): number {
-  const byId = new Map(tasks.map((task) => [task.id, task]))
-  let depth = 0
-  let cursor = byId.get(id)
-  const seen = new Set<string>()
-  while (cursor?.parent && !seen.has(cursor.parent)) {
-    seen.add(cursor.parent)
-    depth += 1
-    cursor = byId.get(cursor.parent)
-  }
-  return depth
-}
+/** States from which the lead may requeue a task with kaban_retry. */
+export const RETRYABLE: readonly Status[] = ["waiting_lead", "failed", "cancelled"]
+
+/** The worker may only ever affect its own running task. */
+export const WORKER_ACTOR: Actor = "worker"

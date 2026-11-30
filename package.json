@@ -1,37 +1,27 @@
 {
-  "name": "openkaban",
-  "version": "0.2.1",
+  "name": "agentkaban",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Agent-managed Kanban board for OpenCode Desktop",
+  "description": "Session-scoped delegation board for orchestrator agents in OpenCode",
   "exports": {
-    ".": "./src/server/index.ts",
+    ".": "./src/plugin/index.ts",
     "./rpc": "./src/rpc.ts",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
-  "files": [
-    "src",
-    "dist",
-    "rune-plugin",
-    "docs",
-    "scripts",
-    "README.md",
-    "LICENSE",
-    "install.ps1",
-    "install.sh"
-  ],
+  "files": ["src", "dist", "docs", "scripts", "README.md", "LICENSE", "install.ps1", "install.sh"],
   "scripts": {
     "build": "vite build",
     "dev": "vite build --watch",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:watch": "vitest",
     "setup:plugin": "node scripts/install.mjs"
   },
   "dependencies": {
     "effect": "4.1.0",
     "@opencode/plugin": "^2.4.3",
-    "jsonc-parser": "^3.3.1",
-    "yaml": "^2.8.1"
+    "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
     "@opencode/client": "^2.4.3",
