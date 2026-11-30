@@ -1,0 +1,44 @@
+{
+  "name": "openkaban",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent-managed Kanban board for OpenCode Desktop",
+  "exports": {
+    ".": "./src/server/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "src",
+    "dist",
+    "docs",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "install.ps1",
+    "install.sh"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "setup:plugin": "node scripts/install.mjs"
+  },
+  "dependencies": {
+    "effect": "4.1.0",
+    "@opencode/plugin": "^2.4.3",
+    "jsonc-parser": "^3.3.1",
+    "yaml": "^2.8.1"
+  },
+  "devDependencies": {
+    "@opencode/client": "^2.4.3",
+    "@types/node": "^24.0.0",
+    "solid-js": "^1.9.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0",
+    "vitest": "^3.2.0"
+  }
+}
