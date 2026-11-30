@@ -91,7 +91,7 @@ describe("AgentKaban installer", () => {
     const dir = await project()
     await mkdir(join(dir, "scripts"), { recursive: true })
     await copyFile(script, join(dir, "scripts", "install.mjs"))
-    await writeFile(join(dir, "package.json"), JSON.stringify({ name: "openkaban", version: "0.0.0" }), "utf8")
+    await writeFile(join(dir, "package.json"), JSON.stringify({ name: "not-agentkaban", version: "0.0.0" }), "utf8")
 
     const result = spawnSync(process.execPath, [join(dir, "scripts", "install.mjs"), "--project", dir, "--no-build"], {
       cwd: dir,

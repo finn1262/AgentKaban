@@ -29,8 +29,8 @@ A single orchestrator agent is good at planning, but its context fills up with i
 ### Windows (PowerShell)
 
 ```powershell
-git clone https://github.com/finn1262/openkaban.git agentkaban
-cd agentkaban
+git clone https://github.com/finn1262/AgentKaban.git AgentKaban
+cd AgentKaban
 npm install
 npm run build
 npm run setup:plugin
@@ -41,8 +41,8 @@ From the clone you can also run `.\install.ps1`, which clones or updates the che
 ### macOS / Linux
 
 ```bash
-git clone https://github.com/finn1262/openkaban.git agentkaban
-cd agentkaban
+git clone https://github.com/finn1262/AgentKaban.git AgentKaban
+cd AgentKaban
 npm install
 npm run build
 npm run setup:plugin

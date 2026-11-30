@@ -7,7 +7,7 @@ and no Rune frontend.
 
 ## Repo and branch
 
-- Repo: `C:\Users\daved\source\openkaban` (GitHub `finn1262/openkaban`)
+- Repo: `C:\Users\daved\AgentKaban` (GitHub `finn1262/AgentKaban`)
 - Integration branch: `revamp/agentkaban`
 - Every workstream gets its own git worktree under `.worktrees/<name>` and its own
   branch `agentkaban/<name>`. Commit there. Do **not** merge, rebase, push, or touch `main`.

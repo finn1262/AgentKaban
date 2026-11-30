@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo="https://github.com/finn1262/openkaban.git"
+repo="https://github.com/finn1262/AgentKaban.git"
 invocation_dir="$(pwd)"
 target="${AGENTKABAN_HOME:-$HOME/.local/share/agentkaban}"
 uninstall=0

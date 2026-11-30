@@ -35,7 +35,7 @@ if ($Project) {
   $Project = [System.IO.Path]::GetFullPath($Project)
 }
 
-$repo = "https://github.com/finn1262/openkaban.git"
+$repo = "https://github.com/finn1262/AgentKaban.git"
 $target = if ($env:AGENTKABAN_HOME) { $env:AGENTKABAN_HOME } else { Join-Path $HOME ".local/share/agentkaban" }
 $local = $PSScriptRoot
 
