@@ -433,8 +433,8 @@ export class KabanManager implements KabanManagerApi {
           if (task.session) this.bindings.set(task.session, { boardID, taskID: task.id, session: task.session })
         }
       }
-      if (result.warnings.length) {
-        await this.appendNote(runtime, undefined, result.warnings.join("; "), "error")
+      if (result.warnings.length && result.board.status !== "paused") {
+        await this.appendNote(runtime, undefined, result.warnings.join("; "), "error").catch(() => undefined)
       }
       if (result.board.status === "paused" && result.board.paused_reason) {
         this.notify(boardID, "paused: " + result.board.paused_reason, "immediate")
@@ -481,6 +481,7 @@ export class KabanManager implements KabanManagerApi {
   private async reconcile(): Promise<void> {
     for (const runtime of [...this.runtimes.values()]) {
       const board = runtime.store.state
+      if (!isActive(board)) continue
       for (const task of Object.values(board.tasks)) {
         if (task.status !== "running") continue
         const session = task.session
