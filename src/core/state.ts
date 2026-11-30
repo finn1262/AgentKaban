@@ -13,6 +13,7 @@ const TRANSITIONS: Record<Status, Partial<Record<Status, readonly Actor[]>>> = {
   },
   ready: {
     running: ["engine"],
+    waiting_lead: ["engine"], // dependency failed after the task was already ready
     cancelled: ["lead", "engine"],
   },
   running: {

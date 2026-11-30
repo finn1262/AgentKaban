@@ -71,6 +71,10 @@ export function reduce(previous: Board | undefined, event: KabanEvent): Board {
       board.tasks[task.id] = task
       const parsed = parseInt(task.id.replace(/\D/g, ""), 10)
       board.next_task = Math.max(board.next_task, Number.isFinite(parsed) ? parsed + 1 : 1)
+      if (event.at - board.counters.window_started_at >= 3_600_000 || event.at < board.counters.window_started_at) {
+        board.counters.window_started_at = event.at
+        board.counters.window_tasks = 0
+      }
       board.counters.window_tasks += 1
       board.last_seq = event.seq
       board.updated_at = event.at
