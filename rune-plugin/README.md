@@ -11,8 +11,8 @@ Install into:
 ```
 
 Then enable **OpenKaban** in Rune's extension/plugin prompt and open it from the
-session side panel, the titlebar pill, or **OpenKaban: open board** in the
-command palette.
+session side panel, the sidebar section under **New session**, the titlebar pill,
+or **OpenKaban: open board** in the command palette.
 
 This folder is copied automatically by `install.ps1`, `install.sh`, and
 `scripts/install.mjs --rune`.
