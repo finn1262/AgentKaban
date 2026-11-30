@@ -120,6 +120,7 @@ const okSchema = object({ ok: boolean }, ["ok"])
 
 export const AgentKabanRpc = Rpc.define({
   id: "agentkaban.board",
+  // @ts-expect-error JSON-schema RPC definitions are accepted at runtime; host types expect Effect schemas
   methods: {
     boards: method(object({ directory: string }), object({ boards: array(summarySchema) }, ["boards"])),
     board: method(object({ boardID: string }, ["boardID"]), boardDetailSchema),
@@ -149,6 +150,7 @@ export const AgentKabanRpc = Rpc.define({
     summary: method(object({ directory: string }), object({ boards: number, running: number, waitingLead: number, done: number, failed: number }, ["boards", "running", "waitingLead", "done", "failed"])),
   },
   events: {
+    // @ts-expect-error JSON-schema event definitions are accepted at runtime; host types expect Effect schemas
     changed: { schema: object({ boardID: string, kind: string }, ["boardID", "kind"]) },
   },
 })
@@ -213,7 +215,8 @@ export type AgentKabanRpcClient = {
   resume(input: { boardID: string }): Promise<{ ok: boolean }>
   setPreset(input: { boardID: string; preset: Preset }): Promise<{ ok: boolean }>
   summary(input: { directory?: string }): Promise<{ boards: number; running: number; waitingLead: number; done: number; failed: number }>
-  events: {
+} & {
+  events: ((input: { boardID: string; cursor?: number; limit?: number }) => Promise<{ events: EventView[]; next?: number }>) & {
     on(name: "changed", listener: (event: { type: string; data: { boardID: string; kind: string } }) => void): () => void
   }
 }
