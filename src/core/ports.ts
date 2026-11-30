@@ -2,7 +2,14 @@ import type { ModelRef, Task, Result, Question, WaitingReason } from "./types"
 
 /** Narrow host port so every engine module can be tested with a fake. */
 export interface SessionHost {
-  create(input: { title: string; agent: string; directory: string; model?: ModelRef }): Promise<{ id: string }>
+  create(input: {
+    title: string
+    agent: string
+    directory: string
+    /** Lead session that owns the board; used as the child session parent. */
+    parentID?: string
+    model?: ModelRef
+  }): Promise<{ id: string }>
   prompt(input: { sessionID: string; text: string }): Promise<void>
   synthetic(input: { sessionID: string; text: string }): Promise<void>
   interrupt(input: { sessionID: string }): Promise<void>
@@ -55,4 +62,12 @@ export interface WorkerBinding {
 
 export interface BoardEventSink {
   changed(boardID: string, kind: string): void
+}
+
+/** Optional session metadata for model tier and brief sizing. */
+export interface SpawnOptions {
+  task: Task
+  boardDirectory: string
+  model?: ModelRef
+  continueFrom?: string
 }
