@@ -81,6 +81,8 @@ interface Runtime {
   locks: LockTable
   worktrees: Map<string, WorktreeEntry>
   fixRounds: Map<string, number>
+  /** Bounded findings shared by workers when config.share_findings is on. */
+  findings: string[]
 }
 
 interface Binding {
@@ -417,7 +419,13 @@ export class KabanManager implements KabanManagerApi {
       const directory = directoryOverride ?? (await this.resolveDirectory(boardID))
       const store = new BoardStore({ boardID, directory })
       const result = await store.open()
-      const runtime: Runtime = { store, locks: new LockTable(), worktrees: new Map(), fixRounds: new Map() }
+      const runtime: Runtime = {
+        store,
+        locks: new LockTable(),
+        worktrees: new Map(),
+        fixRounds: new Map(),
+        findings: [],
+      }
       this.runtimes.set(boardID, runtime)
       for (const task of Object.values(result.board.tasks)) {
         if (task.status === "running") {
@@ -695,7 +703,14 @@ export class KabanManager implements KabanManagerApi {
       const deps = updated.depends_on
         .map((id) => runtime.store.state.tasks[id])
         .filter((dep): dep is Task => !!dep)
-      const compiled = compileBrief({ board: runtime.store.state, task: updated, deps })
+      const shared =
+        runtime.store.state.config.share_findings
+          ? runtime.findings.filter((finding) => !finding.startsWith(fresh.id + ":")).slice(0, 5)
+          : []
+      const baseBrief = compileBrief({ board: runtime.store.state, task: updated, deps })
+      const compiled = shared.length
+        ? baseBrief + "\n\n## Shared findings from this board\n" + shared.map((finding) => "- " + finding).join("\n")
+        : baseBrief
       const note = this.resumeNotes.get(fresh.id)
       this.resumeNotes.delete(fresh.id)
       const prompt =
@@ -870,6 +885,7 @@ export class KabanManager implements KabanManagerApi {
       "board " + board.id + " " + board.status + " preset=" + board.preset,
       "counts: " + Object.entries(counts).map(([status, count]) => status + "=" + count).join(" "),
       "budget: " + board.budget.tokens + " tokens, $" + board.budget.cost_usd.toFixed(4) + ", " + board.budget.tasks + " tasks",
+      "critical path: " + (criticalPath(board).join(" -> ") || "(none)"),
       lines.length ? lines.join("\n") : "(no tasks)",
     ].join("\n")
     const text = withMore(this.decorate(sessionID, body), next)
@@ -1116,6 +1132,8 @@ export class KabanManager implements KabanManagerApi {
     const lease = task.lease ? renewLease(task.lease, this.now(), runtime.store.state.config.lease_ms) : undefined
     if (lease) await this.emit(runtime, { type: "task.patch", actor: "worker", task: task.id, data: { patch: { lease } } })
     if (input.finding && runtime.store.state.config.share_findings) {
+      runtime.findings.unshift(task.id + ": " + clean(input.text))
+      runtime.findings.splice(5)
       this.notify(runtime.store.boardID, "finding " + task.id + ": " + clean(input.text), "deferred")
     }
     return { ok: true, task: runtime.store.state.tasks[task.id], text: this.decorate(runtime.store.boardID, "noted " + task.id) }
