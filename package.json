@@ -12,6 +12,7 @@
   "files": [
     "src",
     "dist",
+    "rune-plugin",
     "docs",
     "scripts",
     "README.md",
