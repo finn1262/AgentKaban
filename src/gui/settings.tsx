@@ -1,221 +1,242 @@
-import { Show, createEffect, createSignal } from "solid-js"
+import { Show, createSignal, onCleanup, onMount } from "solid-js"
 import { usePlugin } from "@opencode/plugin/gui"
+import type { BoardDetailView, BoardSummaryView } from "../rpc"
+import type { Preset } from "../core/types"
 import type { definition } from "./definition"
-import type { BoardConfig } from "../core/types"
-import { boardClient, errorText, selectedDirectory } from "./client"
+import {
+  boardName,
+  createKabanClient,
+  errorText,
+  formatCost,
+  formatTokens,
+  mergeBoards,
+  mergeDirectories,
+  subscribeChanged,
+} from "./client"
+
+const PRESETS: readonly Preset[] = ["strict", "balanced", "autonomous"]
 
 export function Settings() {
   const ctx = usePlugin<typeof definition>()
-  const api = boardClient(ctx)
-  const [config, setConfig] = createSignal<BoardConfig>()
-  const [enabled, setEnabled] = createSignal<boolean | undefined>()
+  const api = createKabanClient(ctx)
+
+  const [board, setBoard] = createSignal<BoardDetailView>()
+  const [boardID, setBoardID] = createSignal("")
+  const [loading, setLoading] = createSignal(true)
   const [saving, setSaving] = createSignal(false)
+  const [saved, setSaved] = createSignal("")
+  const [error, setError] = createSignal("")
 
-  const directory = () => selectedDirectory(ctx)
-
-  let sequence = 0
-
-  const load = async () => {
-    const dir = directory()
-    const current = ++sequence
-    // Drop the previous project's config before the new board arrives.
-    setConfig(undefined)
-    setEnabled(undefined)
-    if (!dir) return
+  const directories = (): string[] => {
+    const projects: (string | undefined)[] = []
     try {
-      const board = await api.board({ directory: dir })
-      if (current !== sequence) return
-      setEnabled(board.exists)
-      // api.board returns a default config even when the board does not exist; never show it as enabled.
-      setConfig(board.exists ? board.config : undefined)
-    } catch (error) {
-      if (current !== sequence) return
-      setConfig(undefined)
-      setEnabled(false)
-      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(error) })
+      for (const project of ctx.servers.get("sidecar")?.data.project.list() ?? []) projects.push(project.canonical)
+    } catch {
+      /* the sidecar may still be starting */
+    }
+    const sessions: (string | undefined)[] = []
+    for (const session of ctx.sessions.list()) sessions.push(session.location?.directory)
+    return mergeDirectories(projects, sessions, [ctx.sessions.current()?.directory])
+  }
+
+  const resolveBoard = async (): Promise<BoardSummaryView | undefined> => {
+    const stored = ctx.stores.selected.value.boardID
+    if (stored) {
+      const value = await api.board({ boardID: stored })
+      return value.board
+    }
+    const list = directories()
+    if (list.length === 0) {
+      const all = await api.boards({})
+      return mergeBoards(all.boards)[0]
+    }
+    const settled = await Promise.allSettled(list.map((directory) => api.boards({ directory })))
+    const pages = settled
+      .filter((result): result is PromiseFulfilledResult<{ boards: BoardSummaryView[] }> => result.status === "fulfilled")
+      .map((result) => result.value.boards)
+    if (pages.length === 0) {
+      const first = settled.find((result): result is PromiseRejectedResult => result.status === "rejected")
+      throw first?.reason ?? new Error("AgentKaban is unavailable")
+    }
+    return mergeBoards(...pages)[0]
+  }
+
+  const load = async (silent = false) => {
+    if (!silent) setLoading(true)
+    setError("")
+    setSaved("")
+    try {
+      const summary = await resolveBoard()
+      if (!summary) {
+        setBoard(undefined)
+        setBoardID("")
+        return
+      }
+      const value = await api.board({ boardID: summary.id })
+      setBoard(value)
+      setBoardID(value.board.id)
+    } catch (cause) {
+      setError(errorText(cause))
+      setBoard(undefined)
+      setBoardID("")
+    } finally {
+      setLoading(false)
     }
   }
 
-  createEffect(() => {
-    directory()
-    void load()
-  })
-
-  const save = async (patch: Partial<BoardConfig>) => {
-    const dir = directory()
-    if (!dir || enabled() !== true || !config()) return
+  const changePreset = async (preset: Preset) => {
+    const id = boardID()
+    if (!id || saving() || board()?.board.preset === preset) return
     setSaving(true)
+    setError("")
+    setSaved("")
     try {
-      const result = await api.updateConfig({ directory: dir, patch })
-      if (directory() === dir && enabled() === true) setConfig(result.config)
-      ctx.toast.show({ variant: "success", title: ctx.t("settings.saved") })
-    } catch (error) {
-      ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(error) })
+      await api.setPreset({ boardID: id, preset })
+      const value = await api.board({ boardID: id })
+      setBoard(value)
+      setSaved(ctx.t("settings.saved"))
+    } catch (cause) {
+      setError(errorText(cause))
     } finally {
       setSaving(false)
     }
   }
 
+  onMount(() => {
+    void load()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const off = subscribeChanged(api, (change) => {
+      if (boardID() && change.boardID !== boardID()) return
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = undefined
+        void load(true)
+      }, 250)
+    })
+    onCleanup(() => {
+      off()
+      if (timer) clearTimeout(timer)
+    })
+  })
+
   return (
-    <div class="ok-settings">
-      <ctx.ui.SettingsLayout title={ctx.t("settings.title")} description={ctx.t("settings.description")}>
-        <Show
-          when={enabled() === true ? config() : undefined}
-          fallback={
-            <Show when={enabled() === false}>
-              <ctx.ui.SettingsSection title={ctx.t("settings.project")}>
-                <ctx.ui.SettingsRow title={ctx.t("settings.noBoard")}>
-                  <span />
-                </ctx.ui.SettingsRow>
-              </ctx.ui.SettingsSection>
-            </Show>
-          }
-        >
-          {(value) => (
-            <>
-              <ctx.ui.SettingsSection title={ctx.t("settings.project")}>
-                <ctx.ui.SettingsRow id="openkaban-autonomy" title={ctx.t("settings.project")} description="Switch projects from the board header.">
-                  <span class="ok-muted">{directory()}</span>
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.autonomy")} description={ctx.t("settings.autonomy.description")}>
-                  <ctx.ui.Select
-                    label={ctx.t("settings.autonomy")}
-                    value={value().autonomy}
-                    options={[
-                      { value: "strict", label: ctx.t("settings.autonomy.strict") },
-                      { value: "balanced", label: ctx.t("settings.autonomy.balanced") },
-                      { value: "autonomous", label: ctx.t("settings.autonomy.autonomous") },
-                    ]}
-                    onChange={(next) => void save({ autonomy: next })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow id="openkaban-paused" title={ctx.t("settings.paused")} description={ctx.t("settings.paused.description")}>
-                  <ctx.ui.Switch
-                    label={ctx.t("settings.paused")}
-                    hideLabel
-                    checked={value().paused}
-                    onChange={(next) => void save({ paused: next })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.auto_triage")} description={ctx.t("settings.auto_triage.description")}>
-                  <ctx.ui.Switch
-                    label={ctx.t("settings.auto_triage")}
-                    hideLabel
-                    checked={value().auto_triage}
-                    onChange={(next) => void save({ auto_triage: next })}
-                  />
-                </ctx.ui.SettingsRow>
-              </ctx.ui.SettingsSection>
+    <ctx.ui.SettingsLayout title={ctx.t("settings.title")} description={ctx.t("settings.description")}>
+      <Show when={loading()}>
+        <ctx.ui.SettingsSection title={ctx.t("settings.title")}>
+          <ctx.ui.SettingsRow title="Loading board…">
+            <span />
+          </ctx.ui.SettingsRow>
+        </ctx.ui.SettingsSection>
+      </Show>
 
-              <ctx.ui.SettingsSection title={ctx.t("settings.concurrent")}>
-                <ctx.ui.SettingsRow id="openkaban-agents" title={ctx.t("settings.concurrent")} description="1 - 8">
-                  <input
-                    class="ok-input"
-                    type="number"
-                    min="1"
-                    max="8"
-                    value={value().max_concurrent}
-                    onChange={(event) => void save({ max_concurrent: Number(event.currentTarget.value) })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.rate")} description="1 - 100">
-                  <input
-                    class="ok-input"
-                    type="number"
-                    min="1"
-                    max="100"
-                    value={value().max_tasks_per_hour}
-                    onChange={(event) => void save({ max_tasks_per_hour: Number(event.currentTarget.value) })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.depth")} description="1 - 6">
-                  <input
-                    class="ok-input"
-                    type="number"
-                    min="1"
-                    max="6"
-                    value={value().max_depth}
-                    onChange={(event) => void save({ max_depth: Number(event.currentTarget.value) })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.attempts")} description="1 - 6">
-                  <input
-                    class="ok-input"
-                    type="number"
-                    min="1"
-                    max="6"
-                    value={value().attempt_cap}
-                    onChange={(event) => void save({ attempt_cap: Number(event.currentTarget.value) })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.budget")}>
-                  <input
-                    class="ok-input"
-                    type="number"
-                    min="0"
-                    step="0.5"
-                    value={value().daily_budget_usd}
-                    onChange={(event) => void save({ daily_budget_usd: Number(event.currentTarget.value) })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.lease")} description="5 - 240">
-                  <input
-                    class="ok-input"
-                    type="number"
-                    min="5"
-                    max="240"
-                    value={value().lease_minutes}
-                    onChange={(event) => void save({ lease_minutes: Number(event.currentTarget.value) })}
-                  />
-                </ctx.ui.SettingsRow>
-              </ctx.ui.SettingsSection>
-
-              <ctx.ui.SettingsSection title={ctx.t("settings.planner") + " / " + ctx.t("settings.worker")}>
-                <ctx.ui.SettingsRow title={ctx.t("settings.planner")} description="Agent id used for triage">
-                  <input
-                    class="ok-input"
-                    value={value().planner_agent}
-                    onChange={(event) => void save({ planner_agent: event.currentTarget.value })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.worker")} description="Agent id used for tasks">
-                  <input
-                    class="ok-input"
-                    value={value().worker_agent}
-                    onChange={(event) => void save({ worker_agent: event.currentTarget.value })}
-                  />
-                </ctx.ui.SettingsRow>
-                <ctx.ui.SettingsRow title={ctx.t("settings.reviewLabels")} description="Comma separated">
-                  <input
-                    class="ok-input"
-                    value={value().review_required_labels.join(", ")}
-                    onChange={(event) =>
-                      void save({
-                        review_required_labels: event.currentTarget.value
-                          .split(",")
-                          .map((label) => label.trim())
-                          .filter(Boolean),
-                      })
-                    }
-                  />
-                </ctx.ui.SettingsRow>
-              </ctx.ui.SettingsSection>
-
-              <Show when={saving()}>
-                <div class="ok-muted">Saving…</div>
-              </Show>
-            </>
-          )}
-        </Show>
-
-        <Show when={!directory()}>
-          <ctx.ui.SettingsSection title={ctx.t("settings.project")}>
-            <ctx.ui.SettingsRow title={ctx.t("settings.noProject")}>
-              <span />
+      <Show when={!loading() && !board()}>
+        <ctx.ui.SettingsSection title={ctx.t("settings.title")}>
+          <ctx.ui.SettingsRow
+            title={ctx.t("board.noBoards")}
+            description="Open a lead session and let the lead delegate work; this page tunes the selected board."
+          >
+            <span />
+          </ctx.ui.SettingsRow>
+          <Show when={error()}>
+            <ctx.ui.SettingsRow title="Error">
+              <span>{error()}</span>
             </ctx.ui.SettingsRow>
-          </ctx.ui.SettingsSection>
-        </Show>
-      </ctx.ui.SettingsLayout>
-    </div>
+          </Show>
+        </ctx.ui.SettingsSection>
+      </Show>
+
+      <Show when={board()}>
+        {(value) => (
+          <>
+            <ctx.ui.SettingsSection title="Board">
+              <ctx.ui.SettingsRow
+                title={boardName(value().board)}
+                description={
+                  value().board.directory +
+                  " · " +
+                  (value().board.status === "active"
+                    ? "active"
+                    : value().board.status === "paused"
+                      ? "paused" + (value().board.pausedReason ? ": " + value().board.pausedReason : "")
+                      : "archived")
+                }
+              >
+                <span>{value().board.id.slice(0, 8)}</span>
+              </ctx.ui.SettingsRow>
+              <ctx.ui.SettingsRow
+                id="agentkaban-preset"
+                title={ctx.t("settings.preset")}
+                description={ctx.t("settings.presetDescription")}
+              >
+                <ctx.ui.Select
+                  label={ctx.t("settings.preset")}
+                  value={value().board.preset}
+                  options={PRESETS.map((preset) => ({ value: preset, label: preset }))}
+                  disabled={saving() || value().board.status !== "active"}
+                  onChange={(preset) => void changePreset(preset as Preset)}
+                />
+              </ctx.ui.SettingsRow>
+              <Show when={saved()}>
+                <ctx.ui.SettingsRow title="Status">
+                  <span>{saved()}</span>
+                </ctx.ui.SettingsRow>
+              </Show>
+              <Show when={error()}>
+                <ctx.ui.SettingsRow title="Error">
+                  <span>{error()}</span>
+                </ctx.ui.SettingsRow>
+              </Show>
+            </ctx.ui.SettingsSection>
+
+            <ctx.ui.SettingsSection
+              title="Scheduling and budget"
+              footer="These values come from the board's config. The current RPC contract does not expose a config mutation, so debounce, concurrency and budget are read-only here. Change them in the board's config file and reload."
+            >
+              <ctx.ui.SettingsRow
+                id="agentkaban-debounce"
+                title={ctx.t("settings.debounce")}
+                description="How long deferred worker notices are coalesced before they reach the lead."
+              >
+                <span>{value().config.debounce_ms + " ms"}</span>
+              </ctx.ui.SettingsRow>
+              <ctx.ui.SettingsRow
+                id="agentkaban-concurrency"
+                title={ctx.t("settings.concurrency")}
+                description="Maximum tasks the scheduler may run at the same time."
+              >
+                <span>{value().config.max_concurrent}</span>
+              </ctx.ui.SettingsRow>
+              <ctx.ui.SettingsRow
+                id="agentkaban-budget"
+                title={ctx.t("board.budget")}
+                description="Tokens and USD spent across this board, with the configured hard caps."
+              >
+                <span>
+                  {formatTokens(value().board.budget.tokens) +
+                    " tok · " +
+                    formatCost(value().board.budget.cost_usd) +
+                    " · cap " +
+                    (value().config.budget_tokens > 0 ? formatTokens(value().config.budget_tokens) + " tok" : "none") +
+                    " / " +
+                    (value().config.budget_usd > 0 ? formatCost(value().config.budget_usd) : "none")}
+                </span>
+              </ctx.ui.SettingsRow>
+              <ctx.ui.SettingsRow
+                title="Attempts"
+                description="Retry cap applied to each task before it waits for the lead."
+              >
+                <span>{value().config.attempt_cap}</span>
+              </ctx.ui.SettingsRow>
+              <ctx.ui.SettingsRow
+                title="Lease"
+                description="How long a worker lease lasts before the manager reconciles the task."
+              >
+                <span>{value().config.lease_ms + " ms"}</span>
+              </ctx.ui.SettingsRow>
+            </ctx.ui.SettingsSection>
+          </>
+        )}
+      </Show>
+    </ctx.ui.SettingsLayout>
   )
 }

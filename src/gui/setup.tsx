@@ -9,97 +9,50 @@ import {
   type PanelTab,
   type Plugin,
 } from "@opencode/plugin/gui"
-import css from "./board.css?inline"
+import css from "./styles.css?inline"
 import { definition } from "./definition"
-import { Board } from "./board"
+import { App } from "./app"
 import { Settings } from "./settings"
-import { boardClient, selectedDirectory } from "./client"
+import { createKabanClient, errorText, subscribeChanged } from "./client"
 
 export const setup: Plugin.Setup<typeof definition> = (ctx) => {
-  const api = boardClient(ctx)
-  const [summary, setSummary] = createSignal({ needsReview: 0, running: 0, boards: 0 })
+  const api = createKabanClient(ctx)
+  const [summary, setSummary] = createSignal({ boards: 0, waiting: 0, running: 0 })
 
-  let lastNeeds: number | undefined
+  const panelKey = () => ctx.id + ":agentkaban"
 
-  const projectDirectories = async () => {
-    const directories = new Set<string>()
-    const server = ctx.servers.get("sidecar")
-    try {
-      await server?.data.project.sync()
-    } catch {
-      /* best effort */
+  const openBoard = (background = false) => {
+    const session = ctx.sessions.current()
+    if (!session) {
+      ctx.layout.settings(ctx.id)
+      return
     }
-    for (const project of server?.data.project.list() ?? []) directories.add(project.canonical)
-    for (const session of ctx.sessions.list()) {
-      const dir = session.location?.directory
-      if (dir) directories.add(dir)
-    }
-    const current = ctx.sessions.current()?.directory
-    if (current) directories.add(current)
-    if (ctx.stores.selected.value.directory) directories.add(ctx.stores.selected.value.directory)
-    for (const dir of ctx.stores.customProjects.value.directories) directories.add(dir)
-    return [...directories]
+    ctx.layout.open(panelKey(), session, { background })
   }
 
   const refreshSummary = async () => {
     try {
-      const projects = await api.projects({ directories: await projectDirectories() })
-      let needsReview = 0
-      let running = 0
-      let boards = 0
-      for (const project of projects.projects) {
-        if (!project.exists) continue
-        boards += 1
-        needsReview += project.needsReview
-        running += project.counts.in_progress ?? 0
-      }
-      const next = { needsReview, running, boards }
-      const before = lastNeeds
-      lastNeeds = next.needsReview
-      setSummary(next)
-      if (before !== undefined && next.needsReview > before) {
-        void ctx.attention.notify({
-          title: ctx.t("notify.review.title"),
-          message: ctx.t("notify.review.message", { count: next.needsReview }),
-          id: "openkaban-review-" + next.needsReview,
-        })
-      }
+      const value = await api.summary({})
+      setSummary({ boards: value.boards, waiting: value.waitingLead, running: value.running })
     } catch {
-      try {
-        const next = await api.summary({})
-        setSummary(next)
-        lastNeeds = next.needsReview
-      } catch {
-        /* server still starting */
-      }
+      /* the desktop sidecar may still be starting */
     }
   }
 
   onMount(() => {
     void refreshSummary()
     const timer = setInterval(() => void refreshSummary(), 10_000)
-    const off = api.events.on("changed", () => void refreshSummary())
+    const off = subscribeChanged(api, () => void refreshSummary())
     onCleanup(() => {
       clearInterval(timer)
       off()
     })
   })
 
-  const openBoard = (background = true) => {
-    const session = ctx.sessions.current()
-    if (!session) {
-      ctx.layout.settings(ctx.id)
-      return
-    }
-    ctx.layout.open(ctx.id + ":board", session, { background })
-  }
-
-  const currentProject = () => selectedDirectory(ctx)
-
   ctx.add(Style, css)
 
-  const boardTab: PanelTab = {
-    id: "board",
+  const tab: PanelTab = {
+    id: "agentkaban",
     get title() {
       return ctx.t("panel.title")
     },
@@ -108,9 +61,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
 
   ctx.add(Panel, {
-    id: "board",
+    id: "agentkaban",
     region: "side",
-    width: 620,
+    width: 720,
     mobile: {
       get title() {
         return ctx.t("panel.title")
@@ -119,19 +72,19 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       kind: "menu",
       icon: ctx.icons.kanban,
     },
-    list: (input) => (input.open.includes("board") ? [boardTab] : []),
-    render: (props) => <Board session={props.session} />,
+    list: (input) => (input.open.includes("agentkaban") ? [tab] : []),
+    render: (props) => <App session={props.session} />,
   })
 
   ctx.add(MenuItem, (): MenuItem => {
     const session = ctx.sessions.current()
     return {
       menu: "session.panel",
-      id: "board",
+      id: "agentkaban",
       title: ctx.t("panel.title"),
       icon: ctx.icons.kanban,
       keybind: ctx.id + ".open",
-      opened: !!session && ctx.layout.state(ctx.id + ":board", session) !== "closed",
+      opened: !!session && ctx.layout.state(panelKey(), session) !== "closed",
       run: () => openBoard(false),
     }
   })
@@ -141,7 +94,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     title: ctx.t("command.open"),
     group: ctx.t("command.category"),
     section: "navigation",
-    bind: "mod+shift+o",
+    bind: "mod+shift+k",
     slash: { name: "kaban" },
     featured: true,
     enabled: !!ctx.sessions.current(),
@@ -149,72 +102,45 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }))
 
   ctx.add(Command, (): Command => ({
-    id: "add",
-    title: ctx.t("command.add"),
-    group: ctx.t("command.category"),
-    section: "general",
-    slash: { name: "kaban-add", arguments: true },
-    enabled: !!ctx.sessions.current(),
-    run: async (input) => {
-      const directory = currentProject()
-      if (!directory) {
-        ctx.toast.show({ variant: "default", title: ctx.t("toast.noSession") })
-        return
-      }
-      const title = typeof input === "string" ? input.trim() : ""
-      ctx.stores.compose.update((draft) => {
-        draft.request += 1
-        draft.directory = directory
-        draft.title = title
-      })
-      openBoard(false)
-    },
-  }))
-
-  ctx.add(Command, (): Command => ({
-    id: "triage",
-    title: ctx.t("command.triage"),
+    id: "halt",
+    title: ctx.t("command.halt"),
     group: ctx.t("command.category"),
     section: "general",
     enabled: !!ctx.sessions.current(),
     run: async () => {
-      const directory = currentProject()
-      if (!directory) return
-      try {
-        const result = await api.triage({ directory })
-        ctx.toast.show({
-          variant: result.started ? "success" : "default",
-          title: result.started ? ctx.t("toast.triage") : ctx.t("toast.triageBusy"),
-        })
-      } catch (error) {
+      const session = ctx.sessions.current()
+      let boardID = ctx.stores.selected.value.boardID
+      if (!boardID && session) {
+        try {
+          const found = await api.boards({ directory: session.directory })
+          boardID = found.boards.find((board) => board.id === session.id)?.id ?? found.boards[0]?.id ?? ""
+        } catch (cause) {
+          ctx.toast.show({
+            variant: "error",
+            title: ctx.t("toast.error"),
+            description: errorText(cause),
+          })
+          return
+        }
+      }
+      if (!boardID) {
         ctx.toast.show({
           variant: "error",
           title: ctx.t("toast.error"),
-          description: error instanceof Error ? error.message : String(error),
+          description: "No AgentKaban board in this session.",
         })
+        return
       }
-    },
-  }))
-
-  ctx.add(Command, (): Command => ({
-    id: "pause",
-    title: ctx.t("command.pause"),
-    group: ctx.t("command.category"),
-    section: "general",
-    enabled: !!ctx.sessions.current(),
-    run: async () => {
-      const directory = currentProject()
-      if (!directory) return
       try {
-        const { config } = await api.config({ directory })
-        const paused = !config.paused
-        await api.pause({ directory, paused })
+        await api.halt({ boardID, keep_results: true })
+        ctx.toast.show({ variant: "success", title: ctx.t("toast.halted") })
+        await refreshSummary()
+      } catch (cause) {
         ctx.toast.show({
-          variant: paused ? "default" : "success",
-          title: paused ? ctx.t("toast.paused") : ctx.t("toast.resumed"),
+          variant: "error",
+          title: ctx.t("toast.error"),
+          description: errorText(cause),
         })
-      } catch (error) {
-        ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: String(error) })
       }
     },
   }))
@@ -228,16 +154,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }))
 
   ctx.add(TitlebarItem, (): TitlebarItem => {
-    const count = summary().needsReview
-    const running = summary().running
+    const value = summary()
     const label =
-      count > 0
-        ? String(count) + " " + ctx.t("board.needs")
-        : running > 0
-          ? String(running) + " " + ctx.t("board.workers")
+      value.waiting > 0
+        ? value.waiting + " waiting"
+        : value.running > 0
+          ? value.running + " running"
           : ctx.t("panel.title")
     return {
-      id: "review",
+      id: "agentkaban",
       label,
       title: ctx.t("command.open"),
       icon: ctx.icons.kanban,
@@ -246,16 +171,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   })
 
   ctx.add(SettingsPage, {
-    id: "openkaban",
+    id: "agentkaban",
     icon: ctx.icons.kanban,
     get title() {
       return ctx.t("settings.title")
     },
     get entries() {
       return [
-        { id: "openkaban-autonomy", title: ctx.t("settings.autonomy"), keywords: "autonomy strict balanced autonomous" },
-        { id: "openkaban-paused", title: ctx.t("settings.paused"), keywords: "pause stop kill switch" },
-        { id: "openkaban-agents", title: ctx.t("settings.planner") + " / " + ctx.t("settings.worker"), keywords: "agent planner worker" },
+        { id: "agentkaban-preset", title: ctx.t("settings.preset"), keywords: "preset strict balanced autonomous" },
+        { id: "agentkaban-debounce", title: ctx.t("settings.debounce"), keywords: "debounce notice timeout" },
+        { id: "agentkaban-concurrency", title: ctx.t("settings.concurrency"), keywords: "concurrency workers parallel" },
+        { id: "agentkaban-budget", title: ctx.t("board.budget"), keywords: "budget tokens usd spend cap" },
       ]
     },
     render: () => <Settings />,

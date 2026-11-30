@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFile, mkdir, readFile, rm, writeFile, access } from "node:fs/promises"
+import { copyFile, mkdir, readFile, writeFile, access } from "node:fs/promises"
 import { constants } from "node:fs"
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
@@ -13,17 +13,61 @@ const { parse, modify, applyEdits, printParseErrorCode } = require("jsonc-parser
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(scriptDir, "..")
 const args = process.argv.slice(2)
-const flag = (name) => args.includes(name)
-const value = (name) => {
-  const index = args.indexOf(name)
-  return index >= 0 ? args[index + 1] : undefined
+
+let project
+let uninstall = false
+let noBuild = false
+let help = false
+
+for (let index = 0; index < args.length; index += 1) {
+  const arg = args[index]
+  if (arg === "--project") {
+    const value = args[index + 1]
+    if (!value) fail("--project needs a directory")
+    project = value
+    index += 1
+  } else if (arg.startsWith("--project=")) {
+    project = arg.slice("--project=".length)
+    if (!project) fail("--project needs a directory")
+  } else if (arg === "--uninstall") {
+    uninstall = true
+  } else if (arg === "--no-build") {
+    noBuild = true
+  } else if (arg === "--global") {
+    // Global is the default; accepted for compatibility with older instructions.
+  } else if (arg === "--help" || arg === "-h") {
+    help = true
+  } else {
+    fail("unknown option: " + arg)
+  }
 }
 
-const uninstall = flag("--uninstall")
-const skipBuild = flag("--no-build")
-const project = value("--project")
-const forceRune = flag("--rune")
-const skipRune = flag("--no-rune")
+function fail(message) {
+  console.error("error: " + message)
+  process.exit(1)
+}
+
+function usage() {
+  console.log(
+    [
+      "Usage: node scripts/install.mjs [options]",
+      "",
+      "Registers this AgentKaban checkout as an OpenCode plugin.",
+      "",
+      "Options:",
+      "  --global             install into the global OpenCode config (default)",
+      "  --project <dir>      install into <dir>/opencode.json(c) instead",
+      "  --uninstall          remove the AgentKaban entry",
+      "  --no-build           skip npm install and npm run build checks",
+      "  -h, --help           show this help",
+    ].join("\n"),
+  )
+}
+
+if (help) {
+  usage()
+  process.exit(0)
+}
 
 const exists = async (path) => {
   try {
@@ -34,67 +78,58 @@ const exists = async (path) => {
   }
 }
 
+const run = (command, commandArgs, cwd) => {
+  const result = spawnSync(command, commandArgs, {
+    cwd,
+    stdio: "inherit",
+    shell: process.platform === "win32",
+  })
+  if (result.status !== 0) {
+    process.exit(result.status ?? 1)
+  }
+}
+
+const packagePath = join(repoRoot, "package.json")
+const packageSource = await readFile(packagePath, "utf8")
+let pkg
+try {
+  pkg = JSON.parse(packageSource)
+} catch {
+  fail("cannot parse " + packagePath)
+}
+if (pkg.name !== "agentkaban") {
+  fail("expected package.json name \"agentkaban\", found \"" + String(pkg.name) + "\"")
+}
+
 const configDir = project
   ? resolve(project)
   : process.env.XDG_CONFIG_HOME
     ? join(process.env.XDG_CONFIG_HOME, "opencode")
     : join(homedir(), ".config", "opencode")
 
-const configPath = project
-  ? (await exists(join(configDir, "opencode.jsonc")))
-    ? join(configDir, "opencode.jsonc")
-    : join(configDir, "opencode.json")
-  : (await exists(join(configDir, "opencode.jsonc")))
-    ? join(configDir, "opencode.jsonc")
-    : join(configDir, "opencode.json")
+const jsoncPath = join(configDir, "opencode.jsonc")
+const jsonPath = join(configDir, "opencode.json")
+const configPath = (await exists(jsoncPath)) ? jsoncPath : jsonPath
+const scope = project ? "project" : "global"
 
-const runeRoot =
-  process.platform === "win32"
-    ? join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "rune-opencode")
-    : process.platform === "darwin"
-      ? join(homedir(), "Library", "Application Support", "rune-opencode")
-      : join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "rune-opencode")
-const runeTarget = join(runeRoot, "plugins", "openkaban")
+console.log("AgentKaban installer")
+console.log("  package: " + pkg.name + " " + (pkg.version ?? ""))
+console.log("  plugin:  " + repoRoot)
+console.log("  config:  " + configPath + " (" + scope + ")")
 
-const installRune = async () => {
-  if (skipRune) return false
-  if (!forceRune && !(await exists(runeRoot))) return false
-  await mkdir(runeTarget, { recursive: true })
-  for (const name of ["plugin.toml", "init.luau", ".luaurc", "README.md"]) {
-    await copyFile(join(repoRoot, "rune-plugin", name), join(runeTarget, name))
-  }
-  return true
-}
-
-const removeRune = async () => {
-  if (!(await exists(runeTarget))) return false
-  await rm(runeTarget, { recursive: true, force: true })
-  return true
-}
-
-console.log("OpenKaban installer")
-console.log("  plugin: " + repoRoot)
-console.log("  config: " + configPath)
-
-if (!skipBuild) {
+if (!noBuild && !uninstall) {
   if (!(await exists(join(repoRoot, "node_modules")))) {
     console.log("\nInstalling dependencies...")
-    const install = spawnSync("npm", ["install", "--no-audit", "--no-fund"], {
-      cwd: repoRoot,
-      stdio: "inherit",
-      shell: process.platform === "win32",
-    })
-    if (install.status !== 0) process.exit(install.status ?? 1)
+    run("npm", ["install", "--no-audit", "--no-fund"], repoRoot)
   }
   if (!(await exists(join(repoRoot, "dist", "gui-experimental.cjs")))) {
-    console.log("\nBuilding the desktop GUI bundle...")
-    const build = spawnSync("npm", ["run", "build"], {
-      cwd: repoRoot,
-      stdio: "inherit",
-      shell: process.platform === "win32",
-    })
-    if (build.status !== 0) process.exit(build.status ?? 1)
+    console.log("\nBuilding the AgentKaban GUI bundle...")
+    run("npm", ["run", "build"], repoRoot)
   }
+}
+
+if (noBuild && !(await exists(join(repoRoot, "dist", "gui-experimental.cjs")))) {
+  console.log("\nNote: dist/gui-experimental.cjs is missing; run npm run build before using the GUI.")
 }
 
 await mkdir(configDir, { recursive: true })
@@ -109,48 +144,70 @@ if (errors.length > 0) {
   }
   process.exit(1)
 }
-if (json === undefined) {
-  console.error("Cannot parse " + configPath)
-  process.exit(1)
+if (json === undefined || json === null || typeof json !== "object" || Array.isArray(json)) {
+  fail("cannot parse " + configPath + " as an object")
 }
 if (json.plugins !== undefined && !Array.isArray(json.plugins)) {
-  console.error(configPath + " has a non-array plugins field; refusing to edit it.")
-  process.exit(1)
+  fail(configPath + " has a non-array plugins field; refusing to edit it")
+}
+
+const canonical = (value) => {
+  const absolute = resolve(value).replace(/[\\/]+$/, "")
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute
 }
 
 const matches = (entry) => {
-  if (typeof entry === "string") return resolve(entry) === repoRoot
+  if (typeof entry === "string") return canonical(entry) === canonical(repoRoot)
   if (entry && typeof entry === "object" && typeof entry.package === "string") {
-    return resolve(entry.package) === repoRoot
+    return canonical(entry.package) === canonical(repoRoot)
   }
   return false
 }
 
 const current = Array.isArray(json.plugins) ? json.plugins : []
 const next = uninstall ? current.filter((entry) => !matches(entry)) : current.some(matches) ? current : [...current, repoRoot]
+const changed =
+  next.length !== current.length || next.some((entry, index) => entry !== current[index])
 
-const edits = modify(source, ["plugins"], next, {
-  formattingOptions: { insertSpaces: true, tabSize: 2 },
-})
-const output = applyEdits(source, edits)
-
-if (await exists(configPath)) {
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-")
-  await copyFile(configPath, configPath + ".bak-" + stamp)
+if (changed) {
+  const formattingOptions = { insertSpaces: true, tabSize: 2 }
+  let output = source
+  if (uninstall) {
+    const indexes = current
+      .map((entry, index) => (matches(entry) ? index : -1))
+      .filter((index) => index >= 0)
+      .sort((left, right) => right - left)
+    for (const index of indexes) {
+      output = applyEdits(output, modify(output, ["plugins", index], undefined, { formattingOptions }))
+    }
+  } else if (Array.isArray(json.plugins)) {
+    output = applyEdits(output, modify(output, ["plugins", current.length], repoRoot, { formattingOptions }))
+  } else {
+    output = applyEdits(output, modify(output, ["plugins"], [repoRoot], { formattingOptions }))
+  }
+  if (await exists(configPath)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+    await copyFile(configPath, configPath + ".bak-" + stamp)
+  }
+  await writeFile(configPath, output.endsWith("\n") ? output : output + "\n", "utf8")
 }
-await writeFile(configPath, output.endsWith("\n") ? output : output + "\n", "utf8")
-
-const runeInstalled = uninstall ? await removeRune() : await installRune()
 
 if (uninstall) {
-  console.log("\nRemoved OpenKaban from " + configPath + ".")
-  if (runeInstalled) console.log("Removed the OpenKaban plugin from " + runeTarget + ".")
+  console.log(
+    changed
+      ? "\nRemoved AgentKaban from " + configPath + "."
+      : "\nAgentKaban was not registered in " + configPath + ".",
+  )
+  console.log("Restart or reload OpenCode Desktop to finish.")
 } else {
-  console.log("\nInstalled OpenKaban in " + configPath + ".")
-  if (runeInstalled) {
-    console.log("Installed the Rune board in " + runeTarget + ".")
-    console.log("Restart Rune, then click Enable when it asks to enable plugin \"OpenKaban\".")
-  }
-  console.log("Next: restart or reload OpenCode Desktop, then open a project.")
-  console.log("The OpenKaban tab appears in the session side panel or the command palette.")
+  console.log(
+    changed
+      ? "\nInstalled AgentKaban in " + configPath + "."
+      : "\nAgentKaban is already registered in " + configPath + ".",
+  )
+  console.log("Next:")
+  console.log("  1. Restart or reload OpenCode Desktop.")
+  console.log("  2. Open a project session and enable AgentKaban if OpenCode asks.")
+  console.log("  3. Open the AgentKaban panel from the session side panel, titlebar, or command palette.")
+  console.log("  4. Give your lead the prompt in docs/agentkaban/lead-prompt.md, then ask it to delegate.")
 }
