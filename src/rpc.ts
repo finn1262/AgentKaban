@@ -25,6 +25,14 @@ const status: Json = {
   enum: ["pending", "ready", "running", "waiting_lead", "done", "failed", "cancelled"],
 }
 
+/** ReviewGate is "none", "verify", or { agent } — not only an object. */
+const reviewGate: Json = {
+  anyOf: [
+    { type: "string", enum: ["none", "verify"] },
+    { type: "object", properties: { agent: string }, required: ["agent"], additionalProperties: true },
+  ],
+}
+
 const taskSchema: Json = object(
   {
     id: string,
@@ -45,7 +53,7 @@ const taskSchema: Json = object(
     accept: array(anyObject),
     touches: anyObject,
     budget: anyObject,
-    review: anyObject,
+    review: reviewGate,
     result: anyObject,
     progress: anyObject,
     question: anyObject,

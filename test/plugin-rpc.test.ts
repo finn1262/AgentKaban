@@ -184,6 +184,18 @@ describe("registerAgentKabanRpc", () => {
     expect(detail.task).not.toHaveProperty("session")
   })
 
+  it("accepts string and object review gates in the board task schema", () => {
+    const board = AgentKabanRpc.methods.board as unknown as {
+      output: { properties: { tasks: { items: { properties: { review: { anyOf: unknown[] } } } } } }
+    }
+    const review = board.output.properties.tasks.items.properties.review
+
+    expect(review.anyOf).toEqual([
+      { type: "string", enum: ["none", "verify"] },
+      { type: "object", properties: { agent: { type: "string" } }, required: ["agent"], additionalProperties: true },
+    ])
+  })
+
   it("includes the agent catalog in the board payload", async () => {
     const { handlers } = await registered()
     const context = callContext()
