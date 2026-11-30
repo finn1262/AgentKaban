@@ -116,18 +116,33 @@ export function reduce(previous: Board | undefined, event: KabanEvent): Board {
         next.started_at = event.at
         next.ended_at = undefined
         next.waiting_reason = undefined
+        // A worker never starts with a stale question or result from a previous attempt.
+        next.question = undefined
+        next.result = undefined
+        next.verification = undefined
       }
-      if (event.data.to === "waiting_lead") next.waiting_reason = event.data.reason
+      if (event.data.to === "waiting_lead") {
+        next.waiting_reason = event.data.reason
+        // The worker is no longer running; keep its session for a warm resume.
+        next.lease = undefined
+      }
       if (event.data.to === "ready") {
         next.waiting_reason = undefined
         next.lease = undefined
         next.ended_at = undefined
+        next.question = undefined
+        next.verification = undefined
+        // Reuse a session only when the transition explicitly carries one.
+        if (!event.data.patch || !("session" in event.data.patch)) next.session = undefined
       }
       if (event.data.to === "done" || event.data.to === "failed" || event.data.to === "cancelled") {
         next.ended_at = event.at
         next.lease = undefined
       }
-      if (event.data.to === "cancelled") next.lease = undefined
+      if (event.data.to === "cancelled") {
+        next.lease = undefined
+        next.question = undefined
+      }
       board.tasks[taskID] = next
       board.last_seq = event.seq
       board.updated_at = event.at
