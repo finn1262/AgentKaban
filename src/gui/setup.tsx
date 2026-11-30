@@ -52,7 +52,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const openBoard = (background = true) => {
     const session = ctx.sessions.current()
     if (!session) {
-      ctx.toast.show({ variant: "default", title: ctx.t("toast.noSession") })
+      ctx.layout.settings(ctx.id)
       return
     }
     ctx.layout.open(ctx.id + ":board", session, { background })
