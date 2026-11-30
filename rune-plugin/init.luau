@@ -70,7 +70,7 @@ return plugin.defineWindow(function(ctx)
 
     local function call(directory: string, method: string, input: any): (any, string?)
         local ok, res = pcall(function()
-            return Server:RpcAsync(RPC_ID, method, input, { directory = directory, timeout = 30 })
+            return Server:RpcAsync(RPC_ID, method, { input = input }, { directory = directory, timeout = 30 })
         end)
         if not ok then
             return nil, "OpenKaban RPC is unavailable. Restart Rune or check that the server plugin is installed."
@@ -473,6 +473,32 @@ return plugin.defineWindow(function(ctx)
 
                 return boardView(view, directory, board)
             end)
+        end,
+    })
+
+    ctx:AddSlot({
+        id = "sidebar",
+        at = "sidebar.section",
+        order = 10,
+        render = function(view, props)
+            local directory = props.directory
+            if directory == nil or directory == "" then directory = routedDirectory() end
+            if directory ~= "" then ensure(directory) end
+            local count = needsFor(directory)
+            local label = if count > 0 then "OpenKaban · " .. tostring(count) .. " need you" else "OpenKaban"
+            return ui.col({ w = "full", gap = 2, py = 4 }, {
+                ui.text("OPENKABAN", { size = 9, weight = "semibold", color = "text-weaker", px = 8 }),
+                ui.button({
+                    text = label,
+                    icon = "task",
+                    variant = "ghost",
+                    w = "full",
+                    onPress = view:Handler(function()
+                        local session = Sessions:Routed()
+                        if session then Layout:TogglePanel("board") end
+                    end),
+                }),
+            })
         end,
     })
 
