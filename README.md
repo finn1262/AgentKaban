@@ -85,7 +85,7 @@ The selector in the board header lists projects known to the desktop app. The bo
 
 ### Settings
 
-On Rune, OpenKaban also appears as a sidebar section under **New session** (Rune’s plugin API has no insertion point between its built-in Automations and New session rows) and as a titlebar pill.
+On Rune, OpenKaban also appears as a full-width sidebar row under **New session** (Rune’s plugin API has no insertion point between its built-in Automations and New session rows, and no top-level page/route contribution). Clicking that row opens and focuses the board panel instead of toggling it off.
 
 On the official desktop GUI, **Settings > OpenKaban** edits autonomy, pause state, auto-triage, concurrency, creation rate, depth, attempt cap, daily budget, lease length, planner/worker agents, and labels that require sign-off. The Rune board exposes Plan / Pause / + Task in the panel; its settings live in `.openkaban/config.yml`.
 
