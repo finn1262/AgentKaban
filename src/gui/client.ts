@@ -1,7 +1,15 @@
 import { OpenKabanRpc, type BoardRpcClient } from "../rpc"
 
 export function boardClient(ctx: { client: unknown }): BoardRpcClient {
-  return (ctx.client as { rpc: (definition: unknown) => BoardRpcClient }).rpc(OpenKabanRpc)
+  const current = () => (ctx.client as { rpc: (definition: unknown) => BoardRpcClient }).rpc(OpenKabanRpc)
+  return new Proxy({} as BoardRpcClient, {
+    get(_target, property) {
+      if (typeof property !== "string") return undefined
+      const client = current()
+      const value = (client as unknown as Record<string, unknown>)[property]
+      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(client) : value
+    },
+  })
 }
 
 export function selectedDirectory(ctx: {

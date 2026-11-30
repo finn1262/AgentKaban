@@ -51,9 +51,7 @@ node scripts/install.mjs --global --uninstall # remove the plugin entry
 
 Restart or reload OpenCode Desktop after installing. The plugin is loaded by the desktop app's background server, so the GUI appears in every window.
 
-<Callout>
-On **OpenCode Rune**, the Luau plugins under `%APPDATA%\rune-opencode\plugins` are a separate system. OpenKaban is an OpenCode plugin loaded through `opencode.json(c)`. If you also use the older manual Kanban Luau plugin, disable one of them in **Settings > Extensions > Plugins** so the two boards do not compete.
-</Callout>
+> **OpenCode Rune note:** the Luau plugins under `%APPDATA%\rune-opencode\plugins` are a separate system. OpenKaban is an OpenCode plugin loaded through `opencode.json(c)`. If you also use the older manual Kanban Luau plugin, disable one of them in **Settings > Extensions > Plugins** so the two boards do not compete.
 
 ## Use
 
