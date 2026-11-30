@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto"
 import { constants } from "node:fs"
-import { access, rename, unlink } from "node:fs/promises"
+import { access, mkdir, open, rename, unlink } from "node:fs/promises"
+import { basename, dirname, join } from "node:path"
 
 export async function exists(path: string): Promise<boolean> {
   try {
@@ -33,6 +35,27 @@ export async function unlinkQuiet(path: string): Promise<void> {
     await unlink(path)
   } catch {
     /* ignore */
+  }
+}
+
+export async function atomicWriteText(file: string, content: string): Promise<void> {
+  await mkdir(dirname(file), { recursive: true })
+  const temp = join(
+    dirname(file),
+    "." + basename(file) + "." + process.pid + "." + randomBytes(4).toString("hex") + ".tmp",
+  )
+  const handle = await open(temp, "w")
+  try {
+    await handle.writeFile(content, "utf8")
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+  try {
+    await renameWithRetry(temp, file)
+  } catch (error) {
+    await unlinkQuiet(temp)
+    throw error
   }
 }
 

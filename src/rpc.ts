@@ -206,7 +206,10 @@ export const OpenKabanRpc = Rpc.define({
       object({ directory: string, id: string, path: string, revision: number }, ["directory", "id", "path"]),
       object({ ok: boolean, revision: number }),
     ),
-    answer: method(object({ directory: string, id: string, answer: string }), object({ ok: boolean })),
+    answer: method(
+      optional({ directory: string, id: string, answer: string, revision: number }, ["directory", "id", "answer"]),
+      object({ ok: boolean }),
+    ),
     comment: method(object({ directory: string, id: string, text: string }), object({ ok: boolean })),
     run: method(object({ directory: string, id: string }), object({ ok: boolean })),
     triage: method(directoryInput, object({ started: boolean })),
@@ -316,7 +319,7 @@ export type BoardRpcClient = {
   move(input: { directory: string; id: string; status: Status; revision?: number }): Promise<{ ok: boolean }>
   attach(input: { directory: string; id: string; path: string; name?: string; revision?: number }): Promise<{ attachment: TaskView["attachments"][number]; revision: number }>
   detach(input: { directory: string; id: string; path: string; revision?: number }): Promise<{ ok: boolean; revision: number }>
-  answer(input: { directory: string; id: string; answer: string }): Promise<{ ok: boolean }>
+  answer(input: { directory: string; id: string; answer: string; revision?: number }): Promise<{ ok: boolean }>
   comment(input: { directory: string; id: string; text: string }): Promise<{ ok: boolean }>
   run(input: { directory: string; id: string }): Promise<{ ok: boolean }>
   triage(input: { directory: string }): Promise<{ started: boolean }>

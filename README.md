@@ -2,7 +2,7 @@
 
 Agent-managed Kanban boards for **OpenCode Desktop** and **OpenCode Rune**. Each project gets a plain-Markdown `.openkaban/` board, and the desktop board shows every project in one place — the way T3 Code's task board groups work across projects instead of tying it to one session. A planner turns intent into prioritized tasks, a dispatcher hands ready tasks to sub-agents, and anything an agent cannot decide lands in **Needs Review** instead of stalling the board.
 
-> Status: v0.2. The desktop board is project-wide, task creation supports rich fields and file attachments, and tasks can be edited in place. The GUI plugin API is experimental; this plugin pins its behavior to the installed OpenCode version's SDK.
+> Status: v0.2.1. The desktop board is project-wide, task creation supports rich fields and file attachments, and tasks can be edited in place. The GUI plugin API is experimental; this plugin pins its behavior to the installed OpenCode version's SDK.
 
 ## What it does
 
@@ -113,7 +113,7 @@ The server part registers an `openkaban` tool namespace:
 | `openkaban_list` | List tasks, optionally filtered by status/label/assignee |
 | `openkaban_get` | Read one task; omitting `id` reads the worker's leased task |
 | `openkaban_create` | Planner: create a task or goal in Inbox |
-| `openkaban_update` | Planner: edit any field and promote to Ready; worker: edit only its own task, never status |
+| `openkaban_update` | Planner: edit any field and promote to Ready; worker: edit its own task and make legal worker status moves |
 | `openkaban_ask` | Ask the user; moves the task to Needs Review |
 | `openkaban_complete` | Terminal: finish with a Result |
 | `openkaban_block` | Terminal: mark blocked with a reason |
@@ -204,7 +204,7 @@ The package ships three parts from one directory:
 
 The store is the only writer. Every mutation goes through a per-project in-process queue plus a `.openkaban/locks/board.lock` file for a second OpenCode process. Writes use temp-file + fsync + rename with Windows `EPERM`/`EBUSY` retries.
 
-## Known limitations (v0.2)
+## Known limitations (v0.2.1)
 
 - The engine runs only while OpenCode Desktop's background server is alive. Leases expire and work is recovered on the next start.
 - The official desktop GUI API is experimental. The plugin pins `@opencode/plugin` `2.4.x`; a future app release may need adapter changes.

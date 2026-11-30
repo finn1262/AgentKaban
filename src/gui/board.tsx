@@ -1,7 +1,9 @@
-import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js"
 import { usePlugin, type MountedSession, type SetupContext } from "@opencode/plugin/gui"
 import type { definition } from "./definition"
 import type { BoardView, ProjectView, TaskView } from "../rpc"
+import { canTransition } from "../core/state"
+import { emptyCounts } from "../core/types"
 import { boardClient, dirName, errorText } from "./client"
 
 type Ctx = SetupContext<typeof definition>
@@ -18,13 +20,9 @@ const COLUMNS = [
 
 type ScopedTask = { task: TaskView; directory: string; project: string }
 
-const DROP_TARGETS: Record<string, string[]> = {
-  inbox: ["cancelled"],
-  ready: ["inbox", "blocked", "done", "cancelled", "needs_review"],
-  blocked: ["ready", "needs_review"],
-  done: ["inbox", "ready", "blocked", "needs_review"],
-  cancelled: ["inbox", "ready", "blocked", "done", "needs_review"],
-}
+const MOVE_REQUIRES_AGENT = new Set<TaskView["status"]>(["in_progress", "needs_review"])
+const canMoveTo = (from: TaskView["status"], to: TaskView["status"]) =>
+  !MOVE_REQUIRES_AGENT.has(to) && canTransition(from, to, "user")
 const priorityClass = (priority: number) => "ok-priority p" + priority
 const priorityLabel = (priority: number) => ["Urgent", "High", "Normal", "Low"][priority] ?? "Normal"
 const splitList = (value: string) =>
@@ -37,9 +35,15 @@ const compact = <T extends Record<string, unknown>>(value: T): T => {
   for (const [key, item] of Object.entries(value)) if (item !== undefined) result[key] = item
   return result as T
 }
+const hostSeparator = (directory: string) => {
+  // Windows drive or UNC paths need a backslash; POSIX paths keep the forward slash.
+  if (/^[a-zA-Z]:[\\/]/.test(directory) || directory.startsWith("\\\\")) return "\\"
+  if (directory.startsWith("/")) return "/"
+  return directory.includes("\\") && !directory.includes("/") ? "\\" : "/"
+}
 const projectPath = (directory: string, path: string) => {
   const base = directory.replace(/[\\/]+$/, "")
-  return path ? base + "\\" + path.replace(/^[\\/]+/, "") : base
+  return path ? base + hostSeparator(directory) + path.replace(/^[\\/]+/, "") : base
 }
 const hue = (name: string) => {
   let value = 0
@@ -59,16 +63,82 @@ export function Board(props: { session: MountedSession }) {
   const [filter, setFilter] = createSignal<"all" | "needs" | "running">("all")
   let sequence = 0
 
-  const selected = () => ctx.stores.selected.value.directory
-  const all = () => !selected()
-  const directory = () => selected() || props.session.directory
+  const [scope, setScope] = createSignal(ctx.stores.selected.value.directory || "")
+  const cleanPath = (value: string) => {
+    const stripped = (value || "").replace(/[\\/]+$/, "")
+    // Preserve a root such as "/" while still treating a trailing separator as insignificant elsewhere.
+    return stripped || value || ""
+  }
+  const sameDirectory = (a: string, b: string) => {
+    // Windows paths are case-insensitive; POSIX paths are not. Normalize separators on both.
+    const normalize = (value: string) => {
+      const normalized = cleanPath(value).replace(/\\/g, "/")
+      const windows = /^[a-zA-Z]:\//.test(normalized) || normalized.startsWith("//")
+      return windows ? normalized.toLowerCase() : normalized
+    }
+    return normalize(a) === normalize(b)
+  }
+
+  const all = () => !scope()
+  const directory = () => scope() || props.session.directory
   const enabled = () => projects().filter((project) => project.exists)
+  const rail = () => {
+    const list = enabled()
+    const current = scope()
+    if (!current || list.some((project) => sameDirectory(project.directory, current))) return list
+    const known = projects().find((project) => sameDirectory(project.directory, current))
+    return [
+      ...list,
+      known ?? {
+        directory: current,
+        name: dirName(current),
+        exists: false,
+        paused: false,
+        counts: emptyCounts(),
+        needsReview: 0,
+      },
+    ]
+  }
   const projectName = (dir: string) =>
-    projects().find((project) => project.directory.toLowerCase() === dir.toLowerCase())?.name ??
-    boards().find((value) => value.directory.toLowerCase() === dir.toLowerCase())?.name ??
+    projects().find((project) => sameDirectory(project.directory, dir))?.name ??
+    boards().find((value) => sameDirectory(value.directory, dir))?.name ??
     dirName(dir)
 
-  const collectDirectories = async () => {
+  const withScopeProject = (list: ProjectView[], dir: string, value?: BoardView): ProjectView[] => {
+    if (!dir) return list
+    const index = list.findIndex((project) => sameDirectory(project.directory, dir))
+    if (index < 0) {
+      return [
+        ...list,
+        {
+          directory: dir,
+          name: value?.name ?? dirName(dir),
+          exists: value?.exists ?? true,
+          paused: value?.paused ?? false,
+          counts: value?.counts ?? emptyCounts(),
+          needsReview: value?.counts?.needs_review ?? 0,
+        },
+      ].sort((a, b) => a.name.localeCompare(b.name))
+    }
+    if (!value) return list
+    const found = list[index]
+    const next = [...list]
+    next[index] = {
+      ...found,
+      directory: dir,
+      name: value.name || found.name,
+      exists: value.exists,
+      paused: value.paused,
+      counts: value.counts,
+      needsReview: value.counts.needs_review,
+    }
+    return next
+  }
+
+  // The selected directory must always have an option, even before projects load or if the RPC omits it.
+  const scopeOptions = () => withScopeProject(projects(), scope())
+
+  const collectDirectories = async (current: string) => {
     const directories = new Set<string>()
     const server = ctx.servers.get("sidecar")
     try {
@@ -82,34 +152,34 @@ export function Board(props: { session: MountedSession }) {
       if (dir) directories.add(dir)
     }
     directories.add(props.session.directory)
-    if (selected()) directories.add(selected())
+    if (current) directories.add(current)
     for (const dir of ctx.stores.customProjects.value.directories) directories.add(dir)
     return [...directories].filter(Boolean)
   }
 
-  const loadProjects = async () => {
-    const directories = await collectDirectories()
+  const loadProjects = async (current: string) => {
+    let list: ProjectView[] = projects()
     try {
-      const result = await api.projects({ directories })
-      const list = result.projects.sort((a, b) => a.name.localeCompare(b.name))
-      setProjects(list)
-      return list
+      const directories = await collectDirectories(current)
+      list = (await api.projects({ directories })).projects
     } catch {
-      return projects()
+      // Keep the last usable list (and the selected directory) rather than dropping the dropdown.
     }
+    return [...withScopeProject(list, current)].sort((a, b) => a.name.localeCompare(b.name))
   }
 
-  const load = async () => {
-    const dir = selected()
+  const load = async (dir: string) => {
     const current = ++sequence
     try {
-      const list = await loadProjects()
+      const list = await loadProjects(dir)
       if (current !== sequence) return
+      setProjects(list)
       if (dir) {
         const value = await api.board({ directory: dir })
         if (current !== sequence) return
         setBoard(value)
         setBoards(value.exists ? [value] : [])
+        setProjects((previous) => withScopeProject(previous, dir, value))
       } else {
         const directories = list.filter((project) => project.exists).map((project) => project.directory)
         const value = await api.boards({ directories })
@@ -126,6 +196,41 @@ export function Board(props: { session: MountedSession }) {
     }
   }
 
+  const applyScope = (dir: string) => {
+    setScope(dir)
+    // Never show cards from the previous project while the new board is loading.
+    setBoard(undefined)
+    setBoards([])
+    setError("")
+    setLoading(true)
+    void load(dir)
+  }
+
+  const select = (dir: string) => {
+    // Set the local scope first: the global store may apply asynchronously.
+    applyScope(dir)
+    ctx.stores.selected.update((draft) => {
+      draft.directory = dir
+    })
+  }
+
+  // The host may apply the global store update late, so keep the native select in sync with the local scope.
+  let scopeSelect: HTMLSelectElement | undefined
+  createEffect(() => {
+    scope() // track the local scope
+    projects() // track options as they arrive
+    queueMicrotask(() => {
+      if (!scopeSelect) return
+      const dir = scope()
+      if (!dir) {
+        if (scopeSelect.value !== "") scopeSelect.value = ""
+        return
+      }
+      const match = [...scopeSelect.options].find((option) => sameDirectory(option.value, dir))
+      if (match && scopeSelect.value !== match.value) scopeSelect.selectedIndex = match.index
+    })
+  })
+
   const openCreate = (directory = "", title = "") => {
     ctx.dialogs.open((dialog) => (
       <CreateTask
@@ -133,14 +238,14 @@ export function Board(props: { session: MountedSession }) {
         projects={projects()}
         defaultDirectory={
           directory ||
-          selected() ||
+          scope() ||
           projects().find((project) => project.directory === props.session.directory)?.directory ||
           enabled()[0]?.directory ||
           props.session.directory
         }
         initialTitle={title}
         onClose={dialog.close}
-        onCreated={() => void load()}
+        onCreated={() => void load(scope())}
       />
     ))
   }
@@ -153,7 +258,7 @@ export function Board(props: { session: MountedSession }) {
         project={scoped.project}
         id={scoped.task.id}
         onClose={dialog.close}
-        onChange={() => void load()}
+        onChange={() => void load(scope())}
       />
     ))
   }
@@ -171,10 +276,10 @@ export function Board(props: { session: MountedSession }) {
         revision: scoped.task.revision,
       })
       ctx.toast.show({ variant: "success", title: ctx.t("task.moved") })
-      await load()
+      await load(scope())
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
-      await load()
+      await load(scope())
     }
   }
 
@@ -182,26 +287,27 @@ export function Board(props: { session: MountedSession }) {
     try {
       await api.run({ directory: scoped.directory, id: scoped.task.id })
       ctx.toast.show({ variant: "success", title: ctx.t("status.in_progress") })
-      await load()
+      await load(scope())
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
-      await load()
+      await load(scope())
     }
   }
 
   const togglePause = async () => {
+    const dir = scope()
     const value = board()
-    if (!value) return
+    if (!dir || !value?.exists) return
     try {
-      await api.pause({ directory: value.directory, paused: !value.paused })
-      await load()
+      await api.pause({ directory: dir, paused: !value.paused })
+      await load(scope())
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
   }
 
   const triage = async () => {
-    const dir = selected()
+    const dir = scope()
     if (!dir) return
     try {
       const result = await api.triage({ directory: dir })
@@ -209,7 +315,7 @@ export function Board(props: { session: MountedSession }) {
         variant: result.started ? "success" : "default",
         title: result.started ? ctx.t("toast.triage") : ctx.t("toast.triageBusy"),
       })
-      await load()
+      await load(scope())
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
@@ -220,7 +326,7 @@ export function Board(props: { session: MountedSession }) {
     try {
       await api.enable({ directory: dir })
       ctx.toast.show({ variant: "success", title: ctx.t("toast.enabled") })
-      await load()
+      await load(scope())
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
@@ -239,22 +345,22 @@ export function Board(props: { session: MountedSession }) {
         if (!draft.directories.includes(dir!)) draft.directories.push(dir!)
       })
       await api.enable({ directory: dir })
-      ctx.stores.selected.update((draft) => {
-        draft.directory = dir!
-      })
-      await load()
+      select(dir)
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
     }
   }
 
-  const select = (dir: string) => {
-    ctx.stores.selected.update((draft) => {
-      draft.directory = dir
-    })
-    setLoading(true)
-    void load()
-  }
+  createEffect(
+    on(
+      () => ctx.stores.selected.value.directory,
+      (dir) => {
+        const next = dir || ""
+        if (sameDirectory(next, scope())) return
+        applyScope(next)
+      },
+    ),
+  )
 
   const scoped = (): ScopedTask[] => {
     if (all()) {
@@ -323,7 +429,7 @@ export function Board(props: { session: MountedSession }) {
       item = scoped().find((value) => value.task.id === raw)
     }
     if (!item || item.task.status === status) return
-    if (!(DROP_TARGETS[status] ?? []).includes(item.task.status)) {
+    if (!canMoveTo(item.task.status, status as TaskView["status"])) {
       ctx.toast.show({ variant: "default", title: ctx.t("task.moveNotAllowed") })
       return
     }
@@ -342,13 +448,13 @@ export function Board(props: { session: MountedSession }) {
   })
 
   onMount(() => {
-    void load()
-    const timer = setInterval(() => void load(), 10_000)
+    void load(scope())
+    const timer = setInterval(() => void load(scope()), 10_000)
     let off: () => void = () => {}
     try {
       off = api.events.on("changed", (event) => {
         const dir = event.data.directory?.toLowerCase()
-        if (!dir || all() || dir === selected().toLowerCase()) void load()
+        if (!dir || all() || sameDirectory(dir, scope())) void load(scope())
       })
     } catch {
       /* polling covers an older host without RPC events */
@@ -377,20 +483,21 @@ export function Board(props: { session: MountedSession }) {
         </div>
         <div class="ok-actions">
           <button class="ok-button primary" onClick={() => openCreate()}>+ {ctx.t("board.newTask")}</button>
-          <button class="ok-icon-button" title={ctx.t("board.refresh")} onClick={() => void load()}>↻</button>
+          <button class="ok-icon-button" title={ctx.t("board.refresh")} onClick={() => void load(scope())}>↻</button>
         </div>
       </div>
 
       <div class="ok-scopebar">
         <select
+          ref={scopeSelect}
           class="ok-select ok-scope"
-          value={selected()}
+          value={scope()}
           onChange={(event) => select(event.currentTarget.value)}
         >
-          <option value="">{ctx.t("board.all")}</option>
-          <For each={projects()}>
+          <option value="" selected={!scope()}>{ctx.t("board.all")}</option>
+          <For each={scopeOptions()}>
             {(project) => (
-              <option value={project.directory}>
+              <option value={project.directory} selected={sameDirectory(project.directory, scope())}>
                 {project.name}
                 {project.exists ? "" : " (" + ctx.t("board.projectMissing") + ")"}
               </option>
@@ -398,7 +505,7 @@ export function Board(props: { session: MountedSession }) {
           </For>
         </select>
         <button class="ok-button" onClick={() => void addProject()}>+ {ctx.t("board.addProject")}</button>
-        <Show when={selected() && board()?.exists}>
+        <Show when={scope() && board()?.exists}>
           <button class="ok-button" onClick={() => void triage()}>{ctx.t("board.plan")}</button>
           <button class="ok-button" onClick={() => void togglePause()}>
             {board()?.paused ? ctx.t("board.resume") : ctx.t("board.pause")}
@@ -406,16 +513,20 @@ export function Board(props: { session: MountedSession }) {
         </Show>
       </div>
 
-      <Show when={all() && enabled().length > 0}>
+      <Show when={rail().length > 0}>
         <div class="ok-projectrail">
           <button class={"ok-projectchip" + (all() ? " active" : "")} onClick={() => select("")}>
             <span class="ok-project-dot" style={{ background: "currentColor" }} />
             {ctx.t("board.all")}
             <span class="ok-project-count">{enabled().length}</span>
           </button>
-          <For each={enabled()}>
+          <For each={rail()}>
             {(project) => (
-              <button class="ok-projectchip" onClick={() => select(project.directory)} title={project.directory}>
+              <button
+                class={"ok-projectchip" + (sameDirectory(project.directory, scope()) ? " active" : "")}
+                onClick={() => select(project.directory)}
+                title={project.directory}
+              >
                 <span class="ok-project-dot" style={{ background: `hsl(${hue(project.name)} 70% 55%)` }} />
                 {project.name}
                 <Show when={project.needsReview > 0}>
@@ -476,11 +587,11 @@ export function Board(props: { session: MountedSession }) {
         </div>
       </Show>
 
-      <Show when={!loading() && selected() && board() && !board()!.exists}>
+      <Show when={!loading() && scope() && board() && !board()!.exists}>
         <div class="ok-empty">
-          <div class="ok-empty-title">{projectName(selected())}</div>
+          <div class="ok-empty-title">{projectName(scope())}</div>
           <div class="ok-muted">{ctx.t("board.notEnabled")}</div>
-          <button class="ok-button primary" onClick={() => void enable(selected())}>
+          <button class="ok-button primary" onClick={() => void enable(scope())}>
             {ctx.t("board.enable")}
           </button>
         </div>
@@ -942,16 +1053,34 @@ function TaskDetail(props: {
   const sendAnswer = (value: string) => {
     const text = value.trim()
     if (!text) return
+    const current = task()
     setAnswer("")
     void act(async () => {
-      await api.answer({ directory: props.directory, id: props.id, answer: text })
+      await api.answer({
+        directory: props.directory,
+        id: props.id,
+        answer: text,
+        revision: current?.revision,
+      })
       ctx.toast.show({ variant: "success", title: ctx.t("task.applied") })
     })
   }
 
-  const move = (status: string) => {
+  const canMove = (status: TaskView["status"]) => {
+    const current = task()
+    return !!current && canMoveTo(current.status, status)
+  }
+
+  const move = (status: TaskView["status"]) => {
+    const current = task()
+    if (!current || !canMoveTo(current.status, status)) return
     void act(async () => {
-      await api.move({ directory: props.directory, id: props.id, status: status as TaskView["status"] })
+      await api.move({
+        directory: props.directory,
+        id: props.id,
+        status,
+        revision: current.revision,
+      })
       ctx.toast.show({ variant: "success", title: ctx.t("task.moved") })
     })
   }
@@ -964,6 +1093,17 @@ function TaskDetail(props: {
     if (text) sendAnswer(text)
   }
 
+  const attachFiles = async (paths: readonly string[]) => {
+    // Attach returns the new revision, so multi-file drops do not race their own writes.
+    let revision = task()?.revision
+    for (const path of paths) {
+      const result = await api.attach({ directory: props.directory, id: props.id, path, revision })
+      revision = result.revision
+    }
+    await refresh()
+    props.onChange()
+  }
+
   const addFiles = async () => {
     if (!ctx.desktop) {
       ctx.toast.show({ variant: "default", title: ctx.t("create.files.unsupported") })
@@ -973,11 +1113,7 @@ function TaskDetail(props: {
       const picked = await ctx.desktop.pick({ multiple: true, title: ctx.t("create.files.pick") })
       if (!picked.length) return
       setBusy(true)
-      for (const path of picked) {
-        await api.attach({ directory: props.directory, id: props.id, path })
-      }
-      await refresh()
-      props.onChange()
+      await attachFiles(picked)
       ctx.toast.show({ variant: "success", title: ctx.t("task.saved") })
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
@@ -998,11 +1134,7 @@ function TaskDetail(props: {
     }
     setBusy(true)
     try {
-      for (const path of paths) {
-        await api.attach({ directory: props.directory, id: props.id, path })
-      }
-      await refresh()
-      props.onChange()
+      await attachFiles(paths)
     } catch (cause) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(cause) })
       await refresh()
@@ -1012,8 +1144,10 @@ function TaskDetail(props: {
   }
 
   const removeFile = (path: string) => {
+    const current = task()
+    if (!current) return
     void act(async () => {
-      await api.detach({ directory: props.directory, id: props.id, path })
+      await api.detach({ directory: props.directory, id: props.id, path, revision: current.revision })
     })
   }
 
@@ -1053,6 +1187,13 @@ function TaskDetail(props: {
               <For each={value().labels}>{(label) => <span class="ok-chip">{label}</span>}</For>
               <span class="ok-muted">rev {value().revision}</span>
             </div>
+
+            <Show when={value().result && (value().status === "done" || value().review?.kind === "signoff")}>
+              <div class="ok-detail-section">
+                <div class="ok-detail-label">{ctx.t("task.result")}</div>
+                <ctx.ui.Markdown text={value().result ?? ""} />
+              </div>
+            </Show>
 
             <Show when={value().status === "needs_review" && value().review}>
               <div class="ok-review">
@@ -1208,19 +1349,12 @@ function TaskDetail(props: {
               </div>
             </div>
 
-            <Show when={value().status === "done" && value().result}>
-              <div class="ok-detail-section">
-                <div class="ok-detail-label">{ctx.t("task.result")}</div>
-                <ctx.ui.Markdown text={value().result ?? ""} />
-              </div>
-            </Show>
-
             <Show when={value().status === "blocked" && value().blocked_reason}>
               <div class="ok-error">{value().blocked_reason}</div>
             </Show>
 
             <div class="ok-row wrap">
-              <Show when={value().status === "inbox"}>
+              <Show when={value().status === "inbox" && canMove("ready")}>
                 <button class="ok-button primary" disabled={busy()} onClick={() => move("ready")}>{ctx.t("status.ready")}</button>
               </Show>
               <Show when={value().status === "ready"}>
@@ -1237,16 +1371,16 @@ function TaskDetail(props: {
                   {ctx.t("task.start")}
                 </button>
               </Show>
-              <Show when={value().status === "blocked" || value().status === "cancelled"}>
+              <Show when={(value().status === "blocked" || value().status === "cancelled") && canMove("ready")}>
                 <button class="ok-button" disabled={busy()} onClick={() => move("ready")}>{ctx.t("status.ready")}</button>
               </Show>
-              <Show when={value().status === "done"}>
+              <Show when={value().status === "done" && canMove("ready")}>
                 <button class="ok-button" disabled={busy()} onClick={() => move("ready")}>{ctx.t("task.reopen")}</button>
               </Show>
-              <Show when={value().status !== "done" && value().status !== "cancelled" && value().status !== "in_progress"}>
+              <Show when={canMove("done")}>
                 <button class="ok-button" disabled={busy()} onClick={() => move("done")}>{ctx.t("status.done")}</button>
               </Show>
-              <Show when={value().status !== "cancelled"}>
+              <Show when={canMove("cancelled")}>
                 <button class="ok-button" disabled={busy()} onClick={() => move("cancelled")}>{ctx.t("task.cancel")}</button>
               </Show>
             </div>

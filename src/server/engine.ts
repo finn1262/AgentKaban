@@ -1,10 +1,11 @@
-import { readFile, writeFile, mkdir } from "node:fs/promises"
-import { basename, join, relative, resolve } from "node:path"
+import { readFile } from "node:fs/promises"
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { BoardStore, StaleRevisionError } from "../core/store"
 import { scaffold } from "../core/scaffold"
-import { depthOf, TransitionError } from "../core/state"
-import { DEFAULT_CONFIG, normalizeConfig } from "../core/config"
+import { canTransition, depthOf, TransitionError } from "../core/state"
+import { DEFAULT_CONFIG, applyConfigPatch } from "../core/config"
+import { atomicWriteText } from "../core/fsutil"
 import {
   emptyCounts,
   type AttachmentSource,
@@ -23,19 +24,24 @@ type Ctx = Plugin.Context
 type Caller = { sessionID: string; agent: string }
 
 const MAX_DIRECTORIES = 100
+const PLANNER_COOLDOWN_MS = 10 * 60_000
+const LEASE_HEARTBEAT_MS = 60_000
 const now = () => Date.now()
 const iso = (ms = Date.now()) => new Date(ms).toISOString()
 const priorityName = ["urgent", "high", "normal", "low"]
+const runtimeKey = (directory: string, id: string) => resolve(directory) + "\u0000" + id.toUpperCase()
 
 export class OpenKabanEngine {
   private stores = new Map<string, BoardStore>()
   private known = new Set<string>()
   private planners = new Map<string, { session: string; started: number }>()
+  private lastPlannerAt = new Map<string, number>()
   private spawning = new Set<string>()
   private attempts = new Map<string, number>()
   private nudgedAt = new Map<string, number>()
+  private heartbeatAt = new Map<string, number>()
+  private sessionCost = new Map<string, { directory: string; cost: number }>()
   private sessionDir = new Map<string, string>()
-  private handled = new Set<string>()
   private timer?: ReturnType<typeof setInterval>
   private abort?: AbortController
   private ticking = false
@@ -293,26 +299,31 @@ export class OpenKabanEngine {
 
   async moveFromRpc(input: { directory: string; id: string; status: Status; revision?: number }) {
     const dir = this.directory(input.directory, true)
-    const allowed: Status[] = ["inbox", "ready", "blocked", "done", "cancelled"]
-    if (!allowed.includes(input.status)) throw new Error("The user cannot move a task to " + input.status)
-    if (input.status === "in_progress") throw new Error("Only the dispatcher can start a task")
     const store = this.store(dir)
-    await store.update(input.id, input.revision, "user", "user", (task) => {
-      task.status = input.status
-      if (input.status === "cancelled" || input.status === "done") task.lease = undefined
+    const task = await store.getTask(input.id)
+    if (!task) throw new Error("Task " + input.id + " not found")
+    if (input.status === "needs_review") throw new Error("Use openkaban_ask to move a task to Needs Review")
+    if (input.status === "in_progress") throw new Error("Only the dispatcher can start a task")
+    if (!canTransition(task.status, input.status, "user")) {
+      throw new Error("The user cannot move a task from " + task.status + " to " + input.status)
+    }
+    await store.update(input.id, input.revision, "user", "user", (value) => {
+      value.status = input.status
+      if (input.status !== "needs_review") value.review = undefined
+      if (input.status === "cancelled" || input.status === "done") value.lease = undefined
     })
+    if (input.status === "ready" || input.status === "done" || input.status === "cancelled") {
+      this.attempts.delete(runtimeKey(dir, task.id))
+    }
     await this.emit(dir, "moved")
     return { ok: true }
   }
 
-  async answerFromRpc(input: { directory: string; id: string; answer: string }) {
+  async answerFromRpc(input: { directory: string; id: string; answer: string; revision?: number }) {
     const dir = this.directory(input.directory, true)
     const store = this.store(dir)
-    const before = await store.getTask(input.id)
-    if (before?.status === "needs_review" && before.review?.kind === "failure" && !/^\s*cancel\s*$/i.test(input.answer)) {
-      this.attempts.delete(before.id)
-    }
-    await store.answerReview(input.id, input.answer, "user")
+    const answered = await store.answerReview(input.id, input.answer, "user", input.revision)
+    this.attempts.delete(runtimeKey(dir, answered.id))
     await this.emit(dir, "answered")
     return { ok: true }
   }
@@ -328,9 +339,9 @@ export class OpenKabanEngine {
   async pauseFromRpc(input: { directory: string; paused: boolean }) {
     const dir = this.directory(input.directory, true)
     const store = this.store(dir)
-    const config = await store.loadConfig()
-    config.paused = input.paused
-    await store.saveConfig(config)
+    const config = await store.mutateConfig((current) => {
+      current.paused = input.paused
+    })
     await this.emit(dir, input.paused ? "paused" : "resumed")
     return { paused: config.paused }
   }
@@ -343,9 +354,7 @@ export class OpenKabanEngine {
   async updateConfigFromRpc(input: { directory: string; patch: Record<string, unknown> }) {
     const dir = this.directory(input.directory, true)
     const store = this.store(dir)
-    const current = await store.loadConfig()
-    const config = normalizeConfig({ ...current, ...input.patch })
-    await store.saveConfig(config)
+    const config = await store.mutateConfig((current) => applyConfigPatch(current, input.patch))
     await this.emit(dir, "config")
     return { config }
   }
@@ -358,8 +367,14 @@ export class OpenKabanEngine {
     if (!task) throw new Error("Task " + input.id + " not found")
     if (board.paused) throw new Error("OpenKaban is paused. Resume it before starting work.")
     if (task.status !== "ready") throw new Error("Task " + task.id + " is not ready")
-    this.attempts.delete(task.id)
-    await this.claimAndSpawn(this.toTask(task), store, board.config, dir)
+    if (!(await this.underBudget(dir, board.config))) {
+      throw new Error(
+        "The OpenKaban daily budget ($" + board.config.daily_budget_usd + ") has been reached. Raise it or wait until tomorrow.",
+      )
+    }
+    this.attempts.delete(runtimeKey(dir, task.id))
+    const claimed = await this.claimAndSpawn(this.toTask(task), store, board.config, dir)
+    if (!claimed) throw new Error("Task " + task.id + " changed while starting; reload and try again")
     return { ok: true }
   }
 
@@ -369,6 +384,11 @@ export class OpenKabanEngine {
     if (!(await store.exists())) throw new Error("OpenKaban is not enabled for this project")
     const config = await store.loadConfig()
     if (config.paused) throw new Error("OpenKaban is paused. Resume it before planning.")
+    if (!(await this.underBudget(dir, config))) {
+      throw new Error(
+        "The OpenKaban daily budget ($" + config.daily_budget_usd + ") has been reached. Raise it or wait until tomorrow.",
+      )
+    }
     const { tasks } = await store.listTasks()
     return { started: await this.startPlanner(dir, store, config, tasks, true) }
   }
@@ -432,7 +452,10 @@ export class OpenKabanEngine {
     return target
   }
 
-  private async findOwned(id: string | undefined, caller: Caller): Promise<{ task: Task; store: BoardStore }> {
+  private async findReadable(
+    id: string | undefined,
+    caller: Caller,
+  ): Promise<{ task: Task; store: BoardStore }> {
     const { store } = await this.callerBoard(caller)
     const tasks = (await store.listTasks()).tasks
     const task = id
@@ -443,10 +466,42 @@ export class OpenKabanEngine {
         id ? "Task " + id + " not found" : "No task is leased to this session. Ask the dispatcher for a task.",
       )
     }
-    if (task.lease && task.lease.session !== caller.sessionID) {
-      throw new Error("Task " + task.id + " is owned by another worker session")
+    return { task, store }
+  }
+
+  private async findOwned(id: string | undefined, caller: Caller): Promise<{ task: Task; store: BoardStore }> {
+    const { task, store } = await this.findReadable(id, caller)
+    if (task.lease?.session !== caller.sessionID) {
+      if (task.lease) throw new Error("Task " + task.id + " is owned by another worker session")
+      throw new Error("Task " + task.id + " is not leased to this session. Only the dispatcher can assign work.")
     }
     return { task, store }
+  }
+
+  private async taskForAgent(
+    id: string | undefined,
+    caller: Caller,
+    plannerAction: string,
+  ): Promise<{ task: Task; store: BoardStore; directory: string; config: BoardConfig; owned: boolean }> {
+    const { store, directory } = await this.callerBoard(caller)
+    const config = await store.loadConfig()
+    const tasks = (await store.listTasks()).tasks
+    const task = id
+      ? tasks.find((value) => value.id === id.toUpperCase())
+      : tasks.find((value) => value.lease?.session === caller.sessionID)
+    if (!task) {
+      throw new Error(
+        id ? "Task " + id + " not found" : "No task is leased to this session. Ask the dispatcher for a task.",
+      )
+    }
+    const owned = task.lease?.session === caller.sessionID
+    if (task.lease && !owned) throw new Error("Task " + task.id + " is owned by another worker session")
+    if (!owned && caller.agent !== config.planner_agent) {
+      throw new Error(
+        "Only the planner agent (" + config.planner_agent + ") can " + plannerAction + " an unleased task",
+      )
+    }
+    return { task, store, directory, config, owned }
   }
 
   async toolList(args: { status?: string; label?: string; assignee?: string }, caller: Caller) {
@@ -473,7 +528,7 @@ export class OpenKabanEngine {
   }
 
   async toolGet(args: { id?: string }, caller: Caller) {
-    const { task } = await this.findOwned(args.id, caller)
+    const { task } = await this.findReadable(args.id, caller)
     return {
       id: task.id,
       title: task.title,
@@ -514,6 +569,10 @@ export class OpenKabanEngine {
     const { store, directory } = await this.callerBoard(caller)
     await store.ensure()
     const config = await store.loadConfig()
+    if (caller.agent !== config.planner_agent) {
+      throw new Error("Only the planner agent (" + config.planner_agent + ") can create tasks")
+    }
+    if (typeof args.title !== "string" || !args.title.trim()) throw new Error("Task title is required")
     const tasks = (await store.listTasks()).tasks
     if (tasks.some((task) => task.lease?.session === caller.sessionID)) {
       throw new Error("A worker cannot create tasks. Finish your task first.")
@@ -578,29 +637,41 @@ export class OpenKabanEngine {
     },
     caller: Caller,
   ) {
-    const { store, directory } = await this.callerBoard(caller)
-    const tasks = (await store.listTasks()).tasks
-    const task = tasks.find((value) => value.id === args.id.toUpperCase())
-    if (!task) throw new Error("Task " + args.id + " not found")
-    const owned = task.lease?.session === caller.sessionID
-    if (task.lease && !owned) throw new Error("Task " + task.id + " is owned by another worker session")
-    if (task.status === "in_progress" && !owned) {
-      throw new Error("Task " + task.id + " is running; wait for it to finish")
+    const { task, store, directory, owned } = await this.taskForAgent(args.id, caller, "update")
+    if (args.status === "needs_review") {
+      throw new Error("Use openkaban_ask to move a task to Needs Review")
     }
-    if (owned && args.status && args.status !== task.status) {
-      throw new Error("Workers cannot change status with openkaban_update; use complete, ask or block")
+    if (args.title !== undefined && !args.title.trim()) throw new Error("Task title cannot be empty")
+    if (args.body !== undefined && !args.body.trim()) throw new Error("Task body cannot be empty")
+    if (owned) {
+      if (args.status && args.status !== task.status && !canTransition(task.status, args.status, "worker")) {
+        throw new Error(
+          "Workers cannot move a task from " + task.status + " to " + args.status + "; use complete, ask or block",
+        )
+      }
+    } else {
+      if (task.status === "in_progress") {
+        throw new Error("Task " + task.id + " is running; wait for it to finish")
+      }
+      if (args.status && ["in_progress", "done"].includes(args.status)) {
+        throw new Error("Only the dispatcher or a worker can move a task to " + args.status)
+      }
+      if (args.status === "cancelled" && task.created_by !== "agent:" + caller.agent) {
+        throw new Error("The planner can only cancel tasks it created")
+      }
     }
     if (task.priority_locked && args.priority !== undefined && args.priority !== task.priority) {
       throw new Error("Priority is locked by the user")
     }
-    if (args.status && ["in_progress", "done"].includes(args.status) && !owned) {
-      throw new Error("Only the dispatcher or a worker can move a task to " + args.status)
-    }
     const actor = owned ? "worker" : "planner"
     const updated = await store.update(task.id, args.revision, actor, "agent:" + caller.agent, (value) => {
-      if (args.title?.trim()) value.title = args.title.trim()
+      if (args.title !== undefined) value.title = args.title.trim()
       if (typeof args.body === "string") value.body = args.body
-      if (args.status) value.status = args.status
+      if (args.status) {
+        value.status = args.status
+        if (args.status !== "needs_review") value.review = undefined
+        if (args.status === "done" || args.status === "blocked" || args.status === "cancelled") value.lease = undefined
+      }
       if (args.priority !== undefined) {
         value.priority = args.priority
         if (!task.priority_locked) value.priority_locked = false
@@ -611,6 +682,9 @@ export class OpenKabanEngine {
       if (args.labels) value.labels = args.labels
       if (args.risk) value.risk = args.risk
     })
+    if (args.status === "ready" || args.status === "done" || args.status === "cancelled") {
+      this.attempts.delete(runtimeKey(directory, task.id))
+    }
     await this.emit(directory, "updated")
     return { id: updated.id, status: updated.status, revision: updated.revision }
   }
@@ -626,10 +700,10 @@ export class OpenKabanEngine {
     },
     caller: Caller,
   ) {
-    const { task, store } = await this.findOwned(args.id, caller)
-    const config = await store.loadConfig()
+    const question = typeof args.question === "string" ? args.question.trim() : ""
+    if (!question) throw new Error("A question is required")
+    const { task, store, config, owned } = await this.taskForAgent(args.id, caller, "ask about")
     const risk = args.risk === "high" ? "high" : task.risk
-    const owned = task.lease?.session === caller.sessionID
     const actor = owned ? "worker" : "planner"
     const proceed =
       risk === "high" || config.autonomy === "strict"
@@ -642,14 +716,14 @@ export class OpenKabanEngine {
       value.lease = undefined
       value.review = {
         kind: args.kind ?? "question",
-        question: args.question,
+        question,
         options: args.options?.length ? args.options : undefined,
         default: args.default,
         proceed_after: proceed,
         risk,
         asked_by: "agent:" + caller.agent,
       }
-      value.body = value.body.trimEnd() + "\n\n## Question\n" + args.question.trim() + "\n"
+      value.body = value.body.trimEnd() + "\n\n## Question\n" + question + "\n"
     })
     await this.emit(store.directory, "asked")
     return { id: updated.id, status: updated.status, proceed_after: proceed }
@@ -657,9 +731,12 @@ export class OpenKabanEngine {
 
   async toolComplete(args: { id?: string; result: string }, caller: Caller) {
     const { task, store } = await this.findOwned(args.id, caller)
+    const result = typeof args.result === "string" ? args.result.trim() : ""
+    if (!result) throw new Error("A completion result is required")
     const config = await store.loadConfig()
     const signoff = this.needsSignoff(task, config)
-    const updated = await store.complete(task.id, args.result, "worker", "agent:" + caller.agent, signoff)
+    const updated = await store.complete(task.id, result, "worker", "agent:" + caller.agent, signoff)
+    this.attempts.delete(runtimeKey(store.directory, task.id))
     await this.emit(store.directory, "completed")
     return { id: updated.id, status: updated.status, signoff }
   }
@@ -673,20 +750,24 @@ export class OpenKabanEngine {
 
   async toolBlock(args: { id?: string; reason: string; depends_on?: string[] }, caller: Caller) {
     const { task, store } = await this.findOwned(args.id, caller)
+    const reason = typeof args.reason === "string" ? args.reason.trim() : ""
+    if (!reason) throw new Error("A blocked reason is required")
     const updated = await store.update(task.id, undefined, "worker", "agent:" + caller.agent, (value) => {
       value.status = "blocked"
       value.lease = undefined
-      value.blocked_reason = args.reason
+      value.blocked_reason = reason
       if (args.depends_on) value.depends_on = args.depends_on.map((id) => id.toUpperCase())
-      value.body = value.body.trimEnd() + "\n\n## Blocked\n" + args.reason.trim() + "\n"
+      value.body = value.body.trimEnd() + "\n\n## Blocked\n" + reason + "\n"
     })
     await this.emit(store.directory, "blocked")
     return { id: updated.id, status: updated.status }
   }
 
   async toolComment(args: { id?: string; text: string }, caller: Caller) {
-    const { task, store } = await this.findOwned(args.id, caller)
-    const updated = await store.comment(task.id, args.text, "agent:" + caller.agent)
+    const text = typeof args.text === "string" ? args.text.trim() : ""
+    if (!text) throw new Error("A comment is required")
+    const { task, store } = await this.taskForAgent(args.id, caller, "comment on")
+    const updated = await store.comment(task.id, text, "agent:" + caller.agent)
     await this.emit(store.directory, "commented")
     return { id: updated.id }
   }
@@ -700,9 +781,12 @@ export class OpenKabanEngine {
       const subscription = this.ctx.event.subscribe({
         types: [
           "session.idle",
+          "session.execution.started",
           "session.execution.failed",
           "session.execution.interrupted",
           "session.execution.succeeded",
+          "session.tool.called",
+          "session.tool.progress",
         ],
         signal,
       } as never)
@@ -722,6 +806,14 @@ export class OpenKabanEngine {
     const sessionID = String(event.data?.sessionID ?? "")
     if (!sessionID) return
     await this.recordSpend(sessionID)
+    if (
+      event.type === "session.execution.started" ||
+      event.type === "session.tool.called" ||
+      event.type === "session.tool.progress"
+    ) {
+      await this.touchLease(sessionID)
+      return
+    }
 
     const planner = [...this.planners.entries()].find(([, value]) => value.session === sessionID)
     if (
@@ -769,6 +861,21 @@ export class OpenKabanEngine {
     } else {
       await this.escalate(task, store, directory, "The worker finished without reporting a result.")
     }
+  }
+
+  private async touchLease(sessionID: string): Promise<void> {
+    if (!this.sessionDir.has(sessionID)) return
+    const last = this.heartbeatAt.get(sessionID) ?? 0
+    if (Date.now() - last < LEASE_HEARTBEAT_MS) return
+    this.heartbeatAt.set(sessionID, Date.now())
+    const found = await this.taskBySession(sessionID)
+    if (!found) return
+    const { task, store } = found
+    if (task.status !== "in_progress" || task.lease?.session !== sessionID) return
+    const config = await store.loadConfig()
+    await store.update(task.id, undefined, "dispatcher", "dispatcher", (value) => {
+      if (value.lease?.session === sessionID) value.lease.expires = now() + config.lease_minutes * 60_000
+    })
   }
 
   private async taskBySession(sessionID: string): Promise<{ task: Task; store: BoardStore; directory: string } | undefined> {
@@ -829,13 +936,20 @@ export class OpenKabanEngine {
       (task) => task.status === "in_progress" && (!task.lease || task.lease.expires < Date.now()),
     )
     for (const task of expired) {
-      await this.escalate(task, store, dir, "The worker lease expired. The session may have crashed or been closed.")
+      // Re-read under the store: a heartbeat may have extended the lease after this tick's snapshot.
+      const current = await store.getTask(task.id)
+      if (!current || current.status !== "in_progress") continue
+      if (current.lease && current.lease.expires >= Date.now()) continue
+      await this.escalate(current, store, dir, "The worker lease expired. The session may have crashed or been closed.")
     }
   }
 
   private async maybePlan(dir: string, store: BoardStore, config: BoardConfig, tasks: Task[]): Promise<void> {
     if (!config.auto_triage) return
     if (this.planners.has(dir)) return
+    const last = this.lastPlannerAt.get(dir) ?? 0
+    if (Date.now() - last < PLANNER_COOLDOWN_MS) return
+    if (!(await this.underBudget(dir, config))) return
     const needsPlanning = tasks.some(
       (task) =>
         task.status === "inbox" ||
@@ -861,48 +975,67 @@ export class OpenKabanEngine {
     let started = 0
     for (const task of candidates) {
       if (started >= capacity) break
-      if (this.spawning.has(task.id)) continue
+      if (this.spawning.has(runtimeKey(dir, task.id))) continue
       if (overlapsAny(task.touches, runningTouches)) continue
-      await this.claimAndSpawn(task, store, config, dir)
+      const claimed = await this.claimAndSpawn(task, store, config, dir)
+      if (!claimed) continue
       runningTouches.push(...task.touches)
       started += 1
     }
   }
 
-  private async claimAndSpawn(task: Task, store: BoardStore, config: BoardConfig, dir: string): Promise<void> {
-    if (this.spawning.has(task.id)) return
-    this.spawning.add(task.id)
+  private async claimAndSpawn(task: Task, store: BoardStore, config: BoardConfig, dir: string): Promise<boolean> {
+    const key = runtimeKey(dir, task.id)
+    if (this.spawning.has(key)) return false
+    this.spawning.add(key)
     try {
-      const attempts = (this.attempts.get(task.id) ?? 0) + 1
+      const attempts = (this.attempts.get(key) ?? 0) + 1
       if (attempts > config.attempt_cap) {
-        await store.update(task.id, undefined, "planner", "dispatcher", (value) => {
-          value.status = "needs_review"
-          value.lease = undefined
-          value.review = {
-            kind: "failure",
-            question: "The attempt cap (" + config.attempt_cap + ") was reached. Retry to reset the counter.",
-            options: ["Retry", "Cancel"],
-            risk: value.risk,
-            asked_by: "dispatcher",
+        try {
+          await store.update(task.id, task.revision, "planner", "dispatcher", (value) => {
+            value.status = "needs_review"
+            value.lease = undefined
+            value.review = {
+              kind: "failure",
+              question: "The attempt cap (" + config.attempt_cap + ") was reached. Retry to reset the counter.",
+              options: ["Retry", "Cancel"],
+              risk: value.risk,
+              asked_by: "dispatcher",
+            }
+            value.body = value.body.trimEnd() + "\n\n## Failure\nAttempt cap reached.\n"
+          })
+        } catch (error) {
+          if (error instanceof StaleRevisionError) {
+            this.attempts.delete(key)
+            return false
           }
-          value.body = value.body.trimEnd() + "\n\n## Failure\nAttempt cap reached.\n"
-        })
+          throw error
+        }
         await store.appendActivity("dispatcher", "attempt_cap", task.id, "attempt " + attempts)
         await this.emit(dir, "escalated")
-        return
+        return false
       }
-      this.attempts.set(task.id, attempts)
-      const claimed = await store.update(task.id, undefined, "dispatcher", "dispatcher", (value) => {
-        value.status = "in_progress"
-        value.lease = {
-          session: "pending",
-          expires: now() + 10 * 60_000,
-          attempt: attempts,
-          started: iso(),
+      this.attempts.set(key, attempts)
+      let claimed: Task
+      try {
+        claimed = await store.update(task.id, task.revision, "dispatcher", "dispatcher", (value) => {
+          value.status = "in_progress"
+          value.lease = {
+            session: "pending",
+            expires: now() + 10 * 60_000,
+            attempt: attempts,
+            started: iso(),
+          }
+          value.review = undefined
+          value.blocked_reason = undefined
+        })
+      } catch (error) {
+        if (error instanceof StaleRevisionError) {
+          this.attempts.delete(key)
+          return false
         }
-        value.review = undefined
-        value.blocked_reason = undefined
-      })
+        throw error
+      }
       let sessionID = ""
       try {
         const session = await this.ctx.session.create({
@@ -924,30 +1057,57 @@ export class OpenKabanEngine {
             String(error),
           false,
         )
-        return
+        return false
       }
       this.sessionDir.set(sessionID, dir)
-      await store.update(task.id, undefined, "dispatcher", "dispatcher", (value) => {
-        if (value.lease) {
-          value.lease.session = sessionID
-          value.lease.expires = now() + config.lease_minutes * 60_000
+      try {
+        await store.update(task.id, claimed.revision, "dispatcher", "dispatcher", (value) => {
+          if (value.lease) {
+            value.lease.session = sessionID
+            value.lease.expires = now() + config.lease_minutes * 60_000
+          }
+        })
+      } catch (error) {
+        if (error instanceof StaleRevisionError) {
+          await store.appendActivity(
+            "dispatcher",
+            "spawn_abandoned",
+            task.id,
+            "Task changed before the worker lease could be attached; session " + sessionID,
+          )
+          this.attempts.delete(key)
+          return false
         }
-      })
+        throw error
+      }
       const brief = this.brief(claimed, config, (await store.listTasks()).tasks, dir)
       try {
         await this.ctx.session.prompt({ sessionID: sessionID as never, text: brief })
       } catch (error) {
         await this.escalate(claimed, store, dir, "The worker session could not be prompted: " + String(error))
-        return
+        return false
       }
       await store.appendActivity("dispatcher", "dispatched", task.id, "session " + sessionID)
       await this.emit(dir, "dispatched")
+      return true
     } finally {
-      this.spawning.delete(task.id)
+      this.spawning.delete(key)
     }
   }
 
+  private confinedAttachment(directory: string, taskId: string, path: string): string | undefined {
+    const root = resolve(directory, ".openkaban", "attachments", taskId)
+    const target = resolve(directory, path)
+    const inside = relative(root, target)
+    if (!inside || inside === ".." || inside.startsWith(".." + sep) || isAbsolute(inside)) return undefined
+    return target
+  }
+
   private brief(task: Task, config: BoardConfig, all: Task[], dir: string): string {
+    const attachments = task.attachments.flatMap((file) => {
+      const target = this.confinedAttachment(dir, task.id, file.path)
+      return target ? [{ file, target }] : []
+    })
     const deps = task.depends_on
       .map((id) => all.find((value) => value.id === id))
       .filter((value): value is Task => !!value)
@@ -968,9 +1128,9 @@ export class OpenKabanEngine {
       "Labels: " + (task.labels.join(", ") || "none"),
       "",
       "## Attached files",
-      task.attachments.length
-        ? task.attachments
-            .map((file) => "- " + file.name + " -> " + join(dir, file.path) + (file.mime ? " (" + file.mime + ")" : ""))
+      attachments.length
+        ? attachments
+            .map(({ file, target }) => "- " + file.name + " -> " + target + (file.mime ? " (" + file.mime + ")" : ""))
             .join("\n")
         : "(none)",
       "",
@@ -1001,8 +1161,11 @@ export class OpenKabanEngine {
     manual: boolean,
   ): Promise<boolean> {
     const current = this.planners.get(dir)
-    if (current && Date.now() - current.started < 10 * 60_000) return false
+    if (current && Date.now() - current.started < PLANNER_COOLDOWN_MS) return false
+    const last = this.lastPlannerAt.get(dir) ?? 0
+    if (!manual && Date.now() - last < PLANNER_COOLDOWN_MS) return false
     if (!manual && config.autonomy === "strict") return false
+    this.lastPlannerAt.set(dir, Date.now())
     let sessionID = ""
     try {
       const session = await this.ctx.session.create({
@@ -1111,7 +1274,7 @@ export class OpenKabanEngine {
     reason: string,
   ): Promise<void> {
     const config = await store.loadConfig()
-    const attempts = this.attempts.get(task.id) ?? task.lease?.attempt ?? 1
+    const attempts = this.attempts.get(runtimeKey(dir, task.id)) ?? task.lease?.attempt ?? 1
     if (attempts >= config.attempt_cap) {
       await this.escalate(task, store, dir, reason + " Attempt cap reached.", false)
       return
@@ -1144,20 +1307,23 @@ export class OpenKabanEngine {
 
   private async recordSpend(sessionID: string): Promise<void> {
     const dir = this.sessionDir.get(sessionID)
-    if (!dir || this.handled.has(sessionID)) return
-    this.handled.add(sessionID)
+    if (!dir) return
     try {
       const info = await this.ctx.session.get({ sessionID: sessionID as never })
       const cost = Number(info.cost ?? 0)
-      if (!cost) return
+      if (!Number.isFinite(cost) || cost < 0) return
+      const previous = this.sessionCost.get(sessionID)
+      const priorCost = previous?.directory === dir ? previous.cost : 0
+      const nextCost = Math.max(priorCost, cost)
+      const delta = nextCost - priorCost
+      if (delta <= 0) return
       const date = new Date().toISOString().slice(0, 10)
       const current = await this.spend(dir)
-      await mkdir(join(dir, ".openkaban", ".cache"), { recursive: true })
-      await writeFile(
+      await atomicWriteText(
         join(dir, ".openkaban", ".cache", "spend.json"),
-        JSON.stringify({ date, usd: current + cost }, null, 2),
-        "utf8",
+        JSON.stringify({ date, usd: current + delta }, null, 2),
       )
+      this.sessionCost.set(sessionID, { directory: dir, cost: nextCost })
     } catch {
       /* budget accounting is best effort */
     }

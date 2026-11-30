@@ -82,7 +82,7 @@ export async function registerTools(ctx: Plugin.Context, engine: OpenKabanEngine
     editor.add({
       name: "openkaban_update",
       description:
-        "Update a task. The planner may change any field and promote inbox tasks to ready. A worker may only edit its own leased task and cannot change status; use complete, ask or block for that.",
+        "Update a task. The planner may change any field and promote inbox tasks to ready. A worker may edit its own leased task and move it to a status the worker state machine allows (for example blocked or done); use complete, ask or block for their dedicated result/reason/question payloads.",
       input: object({
         id: string,
         revision: number,

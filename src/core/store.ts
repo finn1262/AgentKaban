@@ -1,11 +1,11 @@
-import { createHash, randomBytes } from "node:crypto"
-import { copyFile, readFile, readdir, stat, writeFile, open, appendFile, mkdir, rename } from "node:fs/promises"
-import { basename, dirname, extname, join, relative, resolve, sep } from "node:path"
+import { createHash } from "node:crypto"
+import { copyFile, readFile, readdir, stat, open, appendFile, mkdir, rename, writeFile } from "node:fs/promises"
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { appendBody, goalOf, resultOf, serializeTask, splitFrontmatter, withResult } from "./frontmatter"
 import { boardPaths, isEnabled, scaffold } from "./scaffold"
 import { assertTransition, findCycle } from "./state"
 import { DEFAULT_CONFIG, parseConfig, serializeConfig } from "./config"
-import { exists, renameWithRetry, sleep, unlinkQuiet } from "./fsutil"
+import { atomicWriteText, exists, sleep, unlinkQuiet } from "./fsutil"
 import type {
   Actor,
   Attachment,
@@ -76,25 +76,40 @@ const attachmentName = (raw: string): string => {
 const mimeOf = (name: string) => MIME[extname(name).toLowerCase()] ?? "application/octet-stream"
 const asRelative = (path: string) => path.split(sep).join("/")
 
-function normalizeAttachments(raw: unknown): Attachment[] {
+function normalizeAttachments(
+  raw: unknown,
+  taskId: string,
+  directory: string,
+  attachmentsRoot: string,
+): Attachment[] {
   if (!Array.isArray(raw)) return []
+  const root = resolve(attachmentsRoot, taskId)
   return raw
     .filter((value): value is Record<string, unknown> => !!value && typeof value === "object")
     .filter((value) => typeof value.path === "string" && value.path.trim())
     .slice(0, MAX_ATTACHMENTS)
-    .map((value) => {
-      const filePath = asRelative(String(value.path).trim())
-      const name = String(value.name ?? basename(filePath)).trim() || basename(filePath)
-      return {
+    .flatMap((value) => {
+      const target = resolve(directory, String(value.path).trim())
+      const inside = relative(root, target)
+      if (!inside || inside === ".." || inside.startsWith(".." + sep) || isAbsolute(inside)) return []
+      const filePath = asRelative(relative(directory, target))
+      const name = String(value.name ?? basename(target)).trim() || basename(target)
+      return [{
         name,
         path: filePath,
         size: value.size === undefined || value.size === null ? undefined : Number.isFinite(Number(value.size)) ? Number(value.size) : undefined,
         mime: value.mime ? String(value.mime) : mimeOf(name),
-      }
+      }]
     })
 }
 
-function normalizeTask(data: Record<string, unknown>, body: string, file: string): Task {
+function normalizeTask(
+  data: Record<string, unknown>,
+  body: string,
+  file: string,
+  directory: string,
+  attachmentsRoot: string,
+): Task {
   const id = normalizeId(data.id)
   if (!/^OK-[0-9]{4,}$/.test(id)) throw new Error("Invalid task id: " + String(data.id))
   const title = String(data.title ?? "").trim()
@@ -153,7 +168,7 @@ function normalizeTask(data: Record<string, unknown>, body: string, file: string
     depends_on: asStringArray(data.depends_on).map(normalizeId),
     touches: asStringArray(data.touches),
     labels: asStringArray(data.labels),
-    attachments: normalizeAttachments(data.attachments),
+    attachments: normalizeAttachments(data.attachments, id, directory, attachmentsRoot),
     risk: data.risk === "high" ? "high" : "normal",
     revision: Number(data.revision ?? 1) || 1,
     lease,
@@ -194,14 +209,32 @@ export class BoardStore {
     try {
       return parseConfig(await readFile(this.paths.config, "utf8"))
     } catch {
-      return { ...DEFAULT_CONFIG }
+      // Never let an unreadable config silently unpause the board.
+      return { ...DEFAULT_CONFIG, paused: true }
     }
   }
 
   async saveConfig(config: BoardConfig): Promise<BoardConfig> {
-    await this.ensure()
-    await writeFile(this.paths.config, serializeConfig(config), "utf8")
-    return config
+    return this.run(() =>
+      this.withLock(async () => {
+        await this.ensure()
+        await atomicWriteText(this.paths.config, serializeConfig(config))
+        return config
+      }),
+    )
+  }
+
+  async mutateConfig(mutate: (config: BoardConfig) => BoardConfig | void): Promise<BoardConfig> {
+    return this.run(() =>
+      this.withLock(async () => {
+        await this.ensure()
+        // Read inside the lock; a transient read failure must not rewrite defaults.
+        const current = parseConfig(await readFile(this.paths.config, "utf8"))
+        const next = mutate(current) ?? current
+        await atomicWriteText(this.paths.config, serializeConfig(next))
+        return next
+      }),
+    )
   }
 
   private run<T>(fn: () => Promise<T>): Promise<T> {
@@ -221,9 +254,20 @@ export class BoardStore {
         const handle = await open(path, "wx")
         await handle.writeFile(JSON.stringify({ pid: process.pid, time: Date.now() }))
         await handle.close()
+        // Refresh the lock timestamp during long copies so another process does not
+        // mistake a legitimate operation for a crashed writer.
+        let heartbeat = Promise.resolve()
+        const timer = setInterval(() => {
+          heartbeat = heartbeat
+            .then(() => writeFile(path, JSON.stringify({ pid: process.pid, time: Date.now() })))
+            .catch(() => undefined)
+        }, 10_000)
+        timer.unref?.()
         try {
           return await fn()
         } finally {
+          clearInterval(timer)
+          await heartbeat
           await unlinkQuiet(path)
         }
       } catch (error) {
@@ -236,8 +280,17 @@ export class BoardStore {
             continue
           }
         } catch {
-          await unlinkQuiet(path)
-          continue
+          // A partial read (e.g. a heartbeat rewrite) is not proof the lock is
+          // abandoned. Fall back to the file's mtime before breaking it.
+          try {
+            const info = await stat(path)
+            if (Date.now() - info.mtimeMs > 30_000) {
+              await unlinkQuiet(path)
+              continue
+            }
+          } catch {
+            /* lock disappeared; retry */
+          }
         }
         await sleep(50)
       }
@@ -272,10 +325,10 @@ export class BoardStore {
     throw new Error("Could not allocate a task id")
   }
 
-  private async readTaskFile(file: string): Promise<Task> {
+  private async readTaskFile(file: string): Promise<{ task: Task; hash: string }> {
     const raw = await readFile(file, "utf8")
     const parsed = splitFrontmatter(raw)
-    const task = normalizeTask(parsed.data, parsed.body, file)
+    const task = normalizeTask(parsed.data, parsed.body, file, this.directory, this.paths.attachments)
     if (!basename(file).startsWith(task.id)) throw new Error("Filename does not match id " + task.id)
     const hash = hashOf(raw)
     const cached = this.cache.get(task.id)
@@ -285,22 +338,38 @@ export class BoardStore {
       await this.log("system", "external_edit", task.id, "Adopted an edit made outside OpenKaban")
     }
     task.revision = revision
-    this.cache.set(task.id, { hash, revision })
-    return task
+    return { task, hash }
   }
 
   async listTasks(): Promise<{ tasks: Task[]; errors: BoardError[] }> {
     const errors: BoardError[] = []
     const files = await readdir(this.paths.tasks).catch(() => [] as string[])
     const tasks: Task[] = []
-    for (const name of files) {
-      if (!name.endsWith(".md")) continue
+    const seen = new Map<string, string>()
+    const names = files
+      .filter((name) => name.endsWith(".md"))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    for (const name of names) {
       const file = join(this.paths.tasks, name)
       try {
-        tasks.push(await this.readTaskFile(file))
+        const { task, hash } = await this.readTaskFile(file)
+        const existing = seen.get(task.id)
+        if (existing) {
+          const error = new Error("Duplicate task id " + task.id + " (already defined in " + existing + ")")
+          errors.push({ file: name, message: error.message })
+          await this.quarantine(file, error).catch(() => undefined)
+          continue
+        }
+        seen.set(task.id, name)
+        this.cache.set(task.id, { hash, revision: task.revision })
+        tasks.push(task)
       } catch (error) {
-        errors.push({ file: name, message: (error as Error).message })
-        await this.quarantine(file, error as Error).catch(() => undefined)
+        const failure = error as NodeJS.ErrnoException
+        errors.push({ file: name, message: failure.message })
+        // Filesystem errno failures are transient; quarantining could delete a healthy task.
+        // YAML/validation errors may also carry a non-errno code and must still be quarantined.
+        const filesystem = typeof failure.code === "string" && /^E[A-Z0-9]+$/.test(failure.code)
+        if (!filesystem) await this.quarantine(file, failure).catch(() => undefined)
       }
     }
     tasks.sort((a, b) => a.id.localeCompare(b.id))
@@ -316,20 +385,22 @@ export class BoardStore {
     return this.run(() =>
       this.withLock(async () => {
         await this.ensure()
+        const title = typeof input.title === "string" ? input.title.trim() : ""
+        if (!title) throw new Error("Task title is required")
         const { tasks } = await this.listTasks()
         const id = await this.allocateId()
         const timestamp = now()
-        const body = input.body?.trim() || "## Goal\n" + input.title.trim() + "\n"
+        const body = input.body?.trim() || "## Goal\n" + title + "\n"
         const task: Task = {
           id,
-          title: input.title.trim(),
+          title,
           status: "inbox",
           priority: input.priority ?? 2,
           priority_locked: actor === "user" && input.priority !== undefined,
           kind: input.kind ?? "task",
           created_by: input.created_by ?? actorName ?? actor,
           assignee: input.assignee,
-          parent: input.parent,
+          parent: input.parent ? normalizeId(input.parent) : undefined,
           depends_on: input.depends_on ?? [],
           touches: input.touches ?? [],
           labels: input.labels ?? [],
@@ -343,6 +414,9 @@ export class BoardStore {
         const knownIds = new Set(tasks.map((value) => value.id))
         for (const dependency of task.depends_on) {
           if (!knownIds.has(dependency)) throw new Error("Dependency " + dependency + " does not exist")
+        }
+        if (task.parent && !knownIds.has(task.parent)) {
+          throw new Error("Parent task " + task.parent + " does not exist")
         }
         const cycle = findCycle(tasks, task.id, task.depends_on)
         if (cycle) throw new Error("Dependency cycle: " + cycle.join(" -> "))
@@ -382,6 +456,10 @@ export class BoardStore {
         const knownIds = new Set(all.tasks.map((value) => value.id))
         for (const dependency of task.depends_on) {
           if (!knownIds.has(dependency)) throw new Error("Dependency " + dependency + " does not exist")
+        }
+        if (task.parent) {
+          if (task.parent === task.id) throw new Error("A task cannot be its own parent")
+          if (!knownIds.has(task.parent)) throw new Error("Parent task " + task.parent + " does not exist")
         }
         const cycle = findCycle(all.tasks, task.id, task.depends_on)
         if (cycle) throw new Error("Dependency cycle: " + cycle.join(" -> "))
@@ -436,8 +514,8 @@ export class BoardStore {
     })
   }
 
-  async answerReview(id: string, answer: string, actorName = "user"): Promise<Task> {
-    return this.update(id, undefined, "user", actorName, (task) => {
+  async answerReview(id: string, answer: string, actorName = "user", expectedRevision?: number): Promise<Task> {
+    return this.update(id, expectedRevision, "user", actorName, (task) => {
       if (task.status !== "needs_review" || !task.review) {
         throw new Error("Task " + task.id + " is not awaiting review")
       }
@@ -565,24 +643,7 @@ export class BoardStore {
   }
 
   private async atomicWrite(file: string, content: string): Promise<void> {
-    await mkdir(dirname(file), { recursive: true })
-    const temp = join(
-      dirname(file),
-      "." + basename(file) + "." + process.pid + "." + randomBytes(4).toString("hex") + ".tmp",
-    )
-    const handle = await open(temp, "w")
-    try {
-      await handle.writeFile(content, "utf8")
-      await handle.sync()
-    } finally {
-      await handle.close()
-    }
-    try {
-      await renameWithRetry(temp, file)
-    } catch (error) {
-      await unlinkQuiet(temp)
-      throw error
-    }
+    await atomicWriteText(file, content)
   }
 
   private async quarantine(file: string, error: Error): Promise<void> {

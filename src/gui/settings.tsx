@@ -13,18 +13,24 @@ export function Settings() {
 
   const directory = () => selectedDirectory(ctx)
 
+  let sequence = 0
+
   const load = async () => {
     const dir = directory()
-    if (!dir) {
-      setConfig(undefined)
-      setEnabled(undefined)
-      return
-    }
+    const current = ++sequence
+    // Drop the previous project's config before the new board arrives.
+    setConfig(undefined)
+    setEnabled(undefined)
+    if (!dir) return
     try {
       const board = await api.board({ directory: dir })
+      if (current !== sequence) return
       setEnabled(board.exists)
-      setConfig(board.config)
+      // api.board returns a default config even when the board does not exist; never show it as enabled.
+      setConfig(board.exists ? board.config : undefined)
     } catch (error) {
+      if (current !== sequence) return
+      setConfig(undefined)
       setEnabled(false)
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(error) })
     }
@@ -37,11 +43,11 @@ export function Settings() {
 
   const save = async (patch: Partial<BoardConfig>) => {
     const dir = directory()
-    if (!dir) return
+    if (!dir || enabled() !== true || !config()) return
     setSaving(true)
     try {
       const result = await api.updateConfig({ directory: dir, patch })
-      setConfig(result.config)
+      if (directory() === dir && enabled() === true) setConfig(result.config)
       ctx.toast.show({ variant: "success", title: ctx.t("settings.saved") })
     } catch (error) {
       ctx.toast.show({ variant: "error", title: ctx.t("toast.error"), description: errorText(error) })
@@ -54,7 +60,7 @@ export function Settings() {
     <div class="ok-settings">
       <ctx.ui.SettingsLayout title={ctx.t("settings.title")} description={ctx.t("settings.description")}>
         <Show
-          when={config()}
+          when={enabled() === true ? config() : undefined}
           fallback={
             <Show when={enabled() === false}>
               <ctx.ui.SettingsSection title={ctx.t("settings.project")}>
