@@ -345,15 +345,13 @@ return plugin.defineWindow(function(ctx)
         end
 
         local node = ui.col({
-            w = 178,
-            minH = 0,
-            grow = 1,
+            w = 168,
+            minH = 120,
             gap = 6,
             pad = 8,
             fill = column.fill or "surface-1",
             border = column.border or "surface-3",
             radius = 8,
-            scrollY = true,
         }, children)
 
         if ui.dropZone then
@@ -417,7 +415,9 @@ return plugin.defineWindow(function(ctx)
         return ui.col({ w = "full", h = "full", gap = 8, pad = 10, fill = "bg-base" }, {
             header,
             stats,
-            ui.row({ w = "full", grow = 1, gap = 8, scrollX = true }, columns),
+            ui.col({ w = "full", grow = 1, minH = 0, scrollY = true }, {
+                ui.row({ w = "full", gap = 8, wrap = true, align = "start" }, columns),
+            }),
         })
     end
 
