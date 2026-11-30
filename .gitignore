@@ -1,4 +1,5 @@
 node_modules/
-*.log
-*.bak-*
-.openkaban-local/
+dist/
+.worktrees/
+.agentkaban/
+*.tsbuildinfo
