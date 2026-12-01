@@ -1,5 +1,5 @@
 import type { AgentDescriptor } from "../core/ports"
-import type { Board, BoardConfig, Preset, Task } from "../core/types"
+import type { Board, BoardConfig, Preset, Task, TaskBudget, VerificationState } from "../core/types"
 import type { BoardDetailView, BoardSummaryView, EventView } from "../rpc"
 import type {
   AgentsInput, AmendInput, AnswerInput, AskInput, AwaitInput, BlockInput, CancelInput,
@@ -64,6 +64,12 @@ export interface StatusRow {
   detail: string
   description?: string
   progress?: string
+  /** Present only when kaban_status.verbose is true. */
+  lease?: { session: string; expires_at: number; nudges: number }
+  /** Present only when kaban_status.verbose is true. */
+  budget?: TaskBudget
+  /** Present only when kaban_status.verbose is true. */
+  verification?: VerificationState
 }
 
 export interface StatusResult {
@@ -133,7 +139,7 @@ export interface KabanManagerApi {
   rpcAnswer(boardID: string, taskID: string, answer: string, idempotency_key?: string): Promise<{ ok: boolean; task: Task }>
   rpcRetry(boardID: string, taskID: string, note?: string, idempotency_key?: string): Promise<{ ok: boolean }>
   rpcCancel(boardID: string, taskID: string, cascade?: boolean, idempotency_key?: string): Promise<{ ok: boolean }>
-  rpcHalt(boardID: string, keep_results?: boolean): Promise<{ ok: boolean }>
+  rpcHalt(boardID: string): Promise<{ ok: boolean }>
   rpcResume(boardID: string): Promise<{ ok: boolean }>
   rpcSetPreset(boardID: string, preset: Preset, idempotency_key?: string): Promise<{ ok: boolean }>
   summary(directory?: string): Promise<SummaryResult>

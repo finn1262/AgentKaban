@@ -15,6 +15,7 @@
 -- the live state first, and the long brief text later.
 
 local ui = require("@opencode/ui")
+local kanban = require("./kanban")
 
 local view = {}
 
@@ -65,6 +66,18 @@ local STATUS_COLOR = {
     cancelled = "text-weaker",
 }
 
+-- The left rail on a task row. It mirrors the kanban card rail so the two
+-- lists read the same way, while cancelled and pending stay deliberately quiet.
+local STATUS_ACCENT = {
+    pending = "surface-4",
+    ready = "status-info",
+    running = "accent",
+    waiting_lead = "status-warning",
+    done = "status-success",
+    failed = "status-danger",
+    cancelled = "surface-4",
+}
+
 -- Attention order for the task list. A task that needs the lead comes first,
 -- then work that is under way, then work that can start, then failures, then
 -- the quiet history. Ties are broken by priority (ascending) and id.
@@ -107,6 +120,11 @@ local function statusColor(status: string?): string
     return STATUS_COLOR[status] or "text-weaker"
 end
 
+local function statusAccent(status: string?): string
+    if not status then return "surface-4" end
+    return STATUS_ACCENT[status] or "surface-4"
+end
+
 local function boardLabel(status: string?): string
     if not status then return "Unknown" end
     return BOARD_LABEL[status] or status
@@ -134,7 +152,7 @@ end
 local function shortText(value: any, maxLen: number): string
     local s = asString(value)
     s = string.gsub(s, "%s+", " ")
-    if #s > maxLen then return string.sub(s, 1, maxLen - 1) .. "…" end
+    if #s > maxLen then return string.sub(s, 1, maxLen - 3) .. "..." end
     return s
 end
 
@@ -186,7 +204,7 @@ local function formatTime(value: any): string
 end
 
 local function formatDuration(milliseconds: number): string
-    if milliseconds ~= milliseconds or milliseconds < 0 then return "—" end
+    if milliseconds ~= milliseconds or milliseconds < 0 then return "-" end
     local total = math.floor(milliseconds / 1000)
     if total < 60 then return tostring(total) .. "s" end
     local minutes = math.floor(total / 60)
@@ -210,7 +228,7 @@ local function modelLabel(model: any): string
     elseif provider ~= "" then
         base = provider
     end
-    if variant ~= "" then base = base .. " · " .. variant end
+    if variant ~= "" then base = base .. " . " .. variant end
     return base
 end
 
@@ -367,7 +385,7 @@ local function sectionLabel(title: string, trailing: UiNode?): UiNode
 end
 
 local function infoRow(label: string, value: string, help: string?): UiNode
-    local shown = if value ~= "" then value else "—"
+    local shown = if value ~= "" then value else "-"
     return ui.row({ w = "full", gap = 8, align = "start" }, {
         text(label, { size = 11, color = "text-weaker", noWrap = true, w = 88 }),
         ui.text(shown, {
@@ -384,7 +402,7 @@ local function infoRow(label: string, value: string, help: string?): UiNode
 end
 
 local function metaDot(): UiNode
-    return text("·", { size = 11, color = "text-weaker", noWrap = true })
+    return text(".", { size = 11, color = "text-weaker", noWrap = true })
 end
 
 local function countBadge(label: string, value: number, color: string?): UiNode
@@ -490,14 +508,117 @@ local function progressBar(percent: number, height: number?): UiNode
     }, pieces)
 end
 
+-- ------------------------------------------------------------- view modes ---
+
+local MODE_OPTIONS = {
+    { id = "session", label = "This session", help = "Show only the board owned by this OpenCode session." },
+    { id = "all", label = "All sessions", help = "Show every live board in this folder on one kanban." },
+    { id = "specific", label = "Specific", help = "Pick one board in this folder and inspect its tasks." },
+}
+
+local function currentMode(env: any): string
+    if type(env.mode) == "function" then
+        local ok, value = pcall(function() return env.mode() end)
+        if ok and (value == "session" or value == "all" or value == "specific") then
+            return value
+        end
+    end
+    return "session"
+end
+
+local function boardList(env: any): { any }
+    local out: { any } = {}
+    if type(env.boards) ~= "function" then return out end
+    local ok, list = pcall(env.boards)
+    if not ok or type(list) ~= "table" then return out end
+    for _, board in ipairs(list) do
+        if type(board) == "table" then table.insert(out, board) end
+    end
+    return out
+end
+
+local function isArchivedBoard(board: any): boolean
+    return type(board) == "table" and (board.status == "archived" or type(board.archivedAt) == "number")
+end
+
+-- The all mode shows aggregate counts and a meter. The details array carries
+-- one BoardDetailView per readable board, so flattening their tasks is enough.
+local function allBoardTasks(env: any): { any }
+    local out: { any } = {}
+    if type(env.allDetails) ~= "function" then return out end
+    local ok, details = pcall(env.allDetails)
+    if not ok or type(details) ~= "table" then return out end
+    for _, detail in ipairs(details) do
+        if type(detail) == "table" and type(detail.tasks) == "table" then
+            for _, task in ipairs(detail.tasks) do
+                if type(task) == "table" then table.insert(out, task) end
+            end
+        end
+    end
+    return out
+end
+
+local function modeTasks(env: any, mode: string): { any }
+    if mode == "all" then return allBoardTasks(env) end
+    return orderedTasks(env)
+end
+
+local function hasOtherBoards(env: any, sessionID: any): boolean
+    local id = asString(sessionID)
+    for _, board in ipairs(boardList(env)) do
+        if not isArchivedBoard(board) and asString(board.id) ~= id then return true end
+    end
+    return false
+end
+
+-- A compact segmented control: one quiet track with three real buttons. The
+-- active segment keeps the primary variant, so the current mode reads at a
+-- glance; the other segments stay transparent.
+local function modeSelector(env: any, v: View, mode: string): UiNode
+    local children: { UiNode } = {}
+    for _, option in ipairs(MODE_OPTIONS) do
+        local id = asString(option.id)
+        local label = asString(option.label)
+        local help = asString(option.help)
+        local active = id == mode
+        table.insert(children, ui.button({
+            key = "mode-" .. id,
+            text = label,
+            size = "small",
+            px = 7,
+            variant = if active then "primary" else "ghost",
+            pressed = active,
+            help = help,
+            onPress = v:Handler(function()
+                if not active then env.setMode(id) end
+            end),
+        }))
+    end
+    return ui.row({
+        key = "mode-switcher",
+        align = "center",
+        justify = "center",
+        gap = 2,
+        pad = 3,
+        radius = 8,
+        fill = "surface-2",
+        border = "border-weak",
+        borderWidth = 1,
+        shrink = true,
+        role = "group",
+        label = "View mode",
+        help = "View mode: this session, all sessions, or one specific session board.",
+    }, children)
+end
+
 -- ---------------------------------------------------------------- header ---
 
 local function presetSelect(env: any, v: View, board: any): UiNode
     return ui.select({
         key = "preset",
-        w = 132,
+        w = 108,
         shrink = true,
-        minW = 96,
+        minW = 88,
         label = "Preset",
         help = "Board preset",
         value = if type(board) == "table" then asString(board.preset) else nil,
@@ -513,14 +634,14 @@ local function presetSelect(env: any, v: View, board: any): UiNode
     })
 end
 
-local function boardPicker(env: any, v: View): UiNode?
+local function boardPicker(env: any, v: View, mode: string): UiNode?
+    if mode ~= "specific" then return nil end
     local boards = env.boards()
-    if #boards <= 1 then return nil end
     local options = {}
     for _, board in ipairs(boards) do
         table.insert(options, {
             value = tostring(board.id),
-            label = boardName(board) .. " · " .. boardLabel(board.status) .. " · " .. shortID(board.id),
+            label = boardName(board) .. " . " .. boardLabel(board.status) .. " . " .. shortID(board.id),
         })
     end
     return ui.select({
@@ -528,8 +649,9 @@ local function boardPicker(env: any, v: View): UiNode?
         w = 190,
         shrink = true,
         minW = 120,
-        label = "Board",
-        help = "Choose a board in this folder",
+        label = "Session",
+        help = "Choose one session board in this folder",
+        disabled = #boards == 0,
         value = env.boardID(),
         options = options,
         onChange = v:Handler(function(event)
@@ -548,14 +670,15 @@ local function headerBoardName(board: any): UiNode
         help = asString(board.directory),
     }, {
         ui.text(boardName(board), {
-            size = 12,
-            color = "text-weak",
+            size = 13,
+            weight = "medium",
+            color = "text-base",
             truncate = true,
             shrink = true,
             minW = 0,
         }),
         ui.text(" - " .. shortID(board.id), {
-            size = 11,
+            size = 10,
             color = "text-weaker",
             mono = true,
             noWrap = true,
@@ -563,26 +686,198 @@ local function headerBoardName(board: any): UiNode
     })
 end
 
--- At most two compact rows, then the 4 point status meter and a divider.
--- Row 1: brand, board status, preset, refresh, halt/resume.
--- Row 2: board name/id, paused reason, board picker (many boards only) and
---        count badges when the pane is wide enough to hold them.
-local function header(env: any, v: View, props: PanelProps): UiNode
-    local board = env.selectedBoard()
-    local tasks = orderedTasks(env)
-    local showCounts = props.placement ~= "mobile" and props.width >= HEADER_COUNTS_MIN_WIDTH
+local function currentSessionBoard(env: any, props: PanelProps): any?
+    local id = asString(props.sessionId)
+    if id == "" then return nil end
+    for _, board in ipairs(boardList(env)) do
+        if asString(board.id) == id then return board end
+    end
+    return nil
+end
 
-    local top: { UiNode } = {
-        text("AgentKaban", { size = 15, weight = "semibold", color = "text-strong", noWrap = true }),
+-- One quiet line for narrow headers: the total plus only the counts that
+-- matter at the moment. Wide headers keep the full badge row instead.
+local function compactCountSummary(tasks: { any }): UiNode
+    local counts = countTasks(tasks)
+    local children: { UiNode } = {
+        text(plural(#tasks, "task"), { size = 11, color = "text-weaker", noWrap = true }),
     }
-    if board then
+    if counts.running > 0 then
+        table.insert(children, text(plural(counts.running, "running", "running"), {
+            size = 11,
+            color = "accent",
+            noWrap = true,
+        }))
+    end
+    if counts.waiting > 0 then
+        table.insert(children, text(plural(counts.waiting, "waiting", "waiting"), {
+            size = 11,
+            color = "status-warning",
+            noWrap = true,
+        }))
+    end
+    if counts.failed > 0 then
+        table.insert(children, text(plural(counts.failed, "failed", "failed"), {
+            size = 11,
+            color = "status-danger",
+            noWrap = true,
+        }))
+    end
+    return ui.row({ align = "center", gap = 8, wrap = true, shrink = true, minW = 0 }, children)
+end
+
+-- The current session's board is the anchor of all mode. This chip names it
+-- in the aggregate header and says so plainly when the session has no board.
+local function currentSessionChip(env: any, props: PanelProps): UiNode
+    local board = currentSessionBoard(env, props)
+    if board == nil then
+        return ui.row({
+            align = "center",
+            gap = 5,
+            px = 6,
+            py = 2,
+            radius = 4,
+            fill = "surface-2",
+            shrink = true,
+        }, {
+            ui.box({ w = 5, minW = 5, h = 5, radius = 3, fill = "surface-4" }),
+            text("this session: no board", { size = 10, color = "text-weaker", noWrap = true }),
+        })
+    end
+    return ui.row({
+        align = "center",
+        gap = 5,
+        px = 6,
+        py = 2,
+        radius = 4,
+        fill = "accent-subtle",
+        shrink = true,
+        minW = 0,
+        help = "Current session board: " .. asString(board.directory),
+    }, {
+        ui.box({ w = 5, minW = 5, h = 5, radius = 3, fill = "accent" }),
+        text("this session", { size = 10, color = "text-weaker", noWrap = true }),
+        text(boardName(board), {
+            size = 10,
+            weight = "medium",
+            color = "text-strong",
+            truncate = true,
+            shrink = true,
+            minW = 0,
+            maxW = 150,
+        }),
+    })
+end
+
+-- All mode answers three questions on one line: how many sessions are live,
+-- what the aggregate work looks like, and which board belongs to this chat.
+local function allSummary(env: any, props: PanelProps, tasks: { any }, liveBoards: number, archivedBoards: number): UiNode
+    local counts = countTasks(tasks)
+    local queued = counts.pending + counts.ready
+    local detail: { UiNode } = {}
+    if #tasks == 0 then
+        table.insert(detail, text("No tasks yet", { size = 11, color = "text-weaker", noWrap = true }))
+    else
+        table.insert(detail, text(plural(#tasks, "task"), {
+            size = 11,
+            color = "text-weaker",
+            noWrap = true,
+        }))
+        if counts.running > 0 then
+            table.insert(detail, text(plural(counts.running, "running", "running"), {
+                size = 11,
+                weight = "medium",
+                color = "accent",
+                noWrap = true,
+            }))
+        end
+        if counts.waiting > 0 then
+            table.insert(detail, text(plural(counts.waiting, "waiting", "waiting"), {
+                size = 11,
+                weight = "medium",
+                color = "status-warning",
+                noWrap = true,
+            }))
+        end
+        if queued > 0 then
+            table.insert(detail, text(plural(queued, "queued", "queued"), {
+                size = 11,
+                color = "status-info",
+                noWrap = true,
+            }))
+        end
+        if counts.failed > 0 then
+            table.insert(detail, text(plural(counts.failed, "failed", "failed"), {
+                size = 11,
+                weight = "medium",
+                color = "status-danger",
+                noWrap = true,
+            }))
+        end
+        if counts.done > 0 then
+            table.insert(detail, text(plural(counts.done, "done", "done"), {
+                size = 11,
+                color = "status-success",
+                noWrap = true,
+            }))
+        end
+    end
+    if archivedBoards > 0 then
+        table.insert(detail, text(plural(archivedBoards, "archived session") .. " hidden", {
+            size = 11,
+            color = "text-weaker",
+            noWrap = true,
+        }))
+    end
+    return ui.row({ align = "center", gap = 8, wrap = true, shrink = true, minW = 0 }, {
+        ui.row({ align = "center", gap = 6, shrink = true, minW = 0 }, {
+            text("All sessions", { size = 12, weight = "semibold", color = "text-strong", noWrap = true }),
+            countBadge("sessions", liveBoards, "text-strong"),
+        }),
+        ui.row({ align = "center", gap = 8, wrap = true, shrink = true, minW = 0 }, detail),
+        currentSessionChip(env, props),
+    })
+end
+
+-- At most two compact rows, then the 4 point status meter and a divider.
+-- Row 1: brand, mode selector, board status, preset, refresh, halt/resume.
+-- Row 2: all-sessions summary, or board name/id, paused reason, session picker
+--        (specific mode only) and count badges when the pane is wide enough.
+-- The board-specific controls only render for session and specific modes.
+local function header(env: any, v: View, props: PanelProps): UiNode
+    local mode = currentMode(env)
+    local allMode = mode == "all"
+    local boards = boardList(env)
+    local board = if allMode then nil else env.selectedBoard()
+    local tasks = modeTasks(env, mode)
+    local showCounts = props.placement ~= "mobile" and props.width >= HEADER_COUNTS_MIN_WIDTH
+    local compactHeader = props.placement == "mobile" or props.width < SPLIT_MIN_WIDTH
+
+    local liveBoards = 0
+    local archivedBoards = 0
+    for _, item in ipairs(boards) do
+        if isArchivedBoard(item) then
+            archivedBoards += 1
+        else
+            liveBoards += 1
+        end
+    end
+
+    local actions: { UiNode } = {}
+    local top: { UiNode } = {
+        ui.row({ align = "center", gap = 8, shrink = true, minW = 0 }, {
+            text("AgentKaban", { size = 15, weight = "semibold", color = "text-strong", noWrap = true }),
+            modeSelector(env, v, mode),
+        }),
+    }
+    if board and not compactHeader then
         table.insert(top, boardPill(board.status))
     end
-    table.insert(top, ui.spacer({ grow = 1, minW = 4 }))
+    table.insert(top, ui.spacer({ grow = 1, minW = 8 }))
     if board then
         table.insert(top, presetSelect(env, v, board))
     end
-    table.insert(top, ui.button({
+    table.insert(actions, ui.button({
         text = "Refresh",
         size = "small",
         variant = "ghost",
@@ -591,7 +886,7 @@ local function header(env: any, v: View, props: PanelProps): UiNode
     }))
     if board then
         local paused = board.status == "paused"
-        table.insert(top, ui.button({
+        table.insert(actions, ui.button({
             text = if paused then "Resume" else "Halt",
             size = "small",
             variant = if paused then "primary" else "neutral",
@@ -605,10 +900,23 @@ local function header(env: any, v: View, props: PanelProps): UiNode
             end),
         }))
     end
+    table.insert(top, ui.row({
+        align = "center",
+        justify = "end",
+        gap = 6,
+        wrap = false,
+        grow = 1,
+        shrink = board == nil,
+        minW = if board then 230 else 0,
+    }, actions))
 
     local bottom: { UiNode } = {}
-    if board then
+    if allMode then
+        table.insert(bottom, allSummary(env, props, tasks, liveBoards, archivedBoards))
+    elseif board then
+        if compactHeader then table.insert(bottom, boardPill(board.status)) end
         table.insert(bottom, headerBoardName(board))
+        if not showCounts then table.insert(bottom, compactCountSummary(tasks)) end
         if board.status == "paused" and type(board.pausedReason) == "string" and board.pausedReason ~= "" then
             table.insert(bottom, ui.text("paused: " .. shortText(board.pausedReason, MAX_HEADER_PAUSED), {
                 size = 11,
@@ -620,25 +928,24 @@ local function header(env: any, v: View, props: PanelProps): UiNode
                 help = board.pausedReason,
             }))
         end
+        local picker = boardPicker(env, v, mode)
+        if picker then table.insert(bottom, picker) end
+        if showCounts then table.insert(bottom, countBadges(tasks, board)) end
     else
-        table.insert(bottom, text("No board in this folder", {
+        table.insert(bottom, text(if mode == "session" then "No board for this session" else "No AgentKaban boards in this folder", {
             size = 12,
             color = "text-weak",
             grow = 1,
             shrink = true,
             minW = 0,
         }))
-    end
-
-    if board then
-        local picker = boardPicker(env, v)
+        local picker = boardPicker(env, v, mode)
         if picker then table.insert(bottom, picker) end
-        if showCounts then table.insert(bottom, countBadges(tasks, board)) end
     end
 
-    return ui.col({ w = "full", gap = 6, px = 16, pt = 10, pb = 8 }, {
+    return ui.col({ w = "full", gap = 8, px = 16, pt = 12, pb = 10 }, {
         ui.row({ w = "full", align = "center", gap = 8, wrap = true }, top),
-        ui.row({ w = "full", align = "center", gap = 8, wrap = false }, bottom),
+        ui.row({ w = "full", align = "center", gap = 8, wrap = true }, bottom),
         statusMeter(tasks),
         ui.divider({ w = "full" }),
     })
@@ -704,15 +1011,12 @@ local function taskRow(env: any, v: View, task: any, agents: { any }): UiNode
     local title = tostring(task.title or "")
     local children: { UiNode } = {}
 
-    if selected then
-        table.insert(children, ui.box({
-            w = 3,
-            minW = 3,
-            h = "full",
-            fill = "accent",
-            radius = 2,
-        }))
-    end
+    table.insert(children, ui.box({
+        w = 3,
+        minW = 3,
+        h = "full",
+        fill = if selected then "accent" else statusAccent(task.status),
+    }))
 
     local meta: { UiNode } = {
         ui.text(tostring(task.id or ""), {
@@ -749,7 +1053,8 @@ local function taskRow(env: any, v: View, task: any, agents: { any }): UiNode
     local content: { UiNode } = {
         ui.text(title, {
             size = 13,
-            weight = "medium",
+            weight = "semibold",
+            lineHeight = 17,
             color = if dim then "text-weak" else "text-strong",
             wrap = true,
             selectable = true,
@@ -796,7 +1101,7 @@ local function taskRow(env: any, v: View, task: any, agents: { any }): UiNode
     end
 
     if summary ~= "" then
-        table.insert(content, ui.text("· " .. summary, {
+        table.insert(content, ui.text(summary, {
             size = 11,
             color = "text-weak",
             truncate = true,
@@ -813,7 +1118,7 @@ local function taskRow(env: any, v: View, task: any, agents: { any }): UiNode
         gap = 3,
         py = 8,
         pr = 9,
-        pl = if selected then 9 else 12,
+        pl = 9,
     }, content))
 
     local label = tostring(task.id or "") .. " " .. title .. ", " .. statusWord(task.status)
@@ -915,9 +1220,23 @@ local function taskList(env: any, v: View, showCounts: boolean): UiNode
         taskListHeader(env, tasks, showCounts),
     }
     if #tasks == 0 then
-        table.insert(children, ui.col({ w = "full", gap = 4, pad = 12, center = true }, {
-            text("No tasks delegated yet.", { size = 12, color = "text-weak" }),
-            text("The lead adds tasks from the kaban tools.", { size = 11, color = "text-weaker" }),
+        table.insert(children, ui.col({
+            w = "full",
+            gap = 5,
+            pad = 16,
+            radius = 6,
+            fill = "surface-1",
+            border = "border-weak",
+            borderWidth = 1,
+            center = true,
+        }, {
+            text("No tasks delegated yet.", { size = 12, weight = "medium", color = "text-weak" }),
+            ui.text("The lead adds tasks from the kaban tools.", {
+                size = 11,
+                color = "text-weaker",
+                wrap = true,
+                textAlign = "center",
+            }),
         }))
     else
         for _, group in ipairs(TASK_GROUPS) do
@@ -1204,7 +1523,7 @@ local function resultSection(task: any): UiNode?
         for _, check in ipairs(verification) do
             if type(check) == "table" then
                 local ok = check.ok == true
-                local line = (if ok then "✓ " else "✗ ") .. asString(check.check)
+                local line = (if ok then "[ok] " else "[x] ") .. asString(check.check)
                 local output = asString(check.output_ref)
                 table.insert(rows, ui.text(line, {
                     size = 12,
@@ -1223,7 +1542,7 @@ local function resultSection(task: any): UiNode?
             text("Assumptions", { size = 10, weight = "semibold", color = "text-weaker" }),
         }
         for _, assumption in ipairs(assumptions) do
-            table.insert(rows, ui.text("• " .. assumption, {
+            table.insert(rows, ui.text("- " .. assumption, {
                 size = 12,
                 color = "text-weak",
                 wrap = true,
@@ -1307,9 +1626,9 @@ local function agentSection(agents: { any }, task: any): UiNode
     return ui.col({ w = "full", gap = 4 }, {
         sectionLabel("Agent"),
         infoRow("Name", name),
-        infoRow("Id", if shownID ~= "" then shownID else "—"),
-        infoRow("Mode", if mode ~= "" then mode else "—"),
-        infoRow("Model", if model ~= "" then model else "—"),
+        infoRow("Id", if shownID ~= "" then shownID else "-"),
+        infoRow("Mode", if mode ~= "" then mode else "-"),
+        infoRow("Model", if model ~= "" then model else "-"),
         infoRow("Description", if description ~= "" then description else "No description"),
     })
 end
@@ -1356,8 +1675,8 @@ local function leaseText(task: any): string
     local parts: { string } = {}
     if session ~= "" then table.insert(parts, "session " .. shortID(session)) end
     if expires ~= nil then table.insert(parts, "until " .. formatTime(expires)) end
-    if #parts == 0 then return "—" end
-    return table.concat(parts, " · ")
+    if #parts == 0 then return "-" end
+    return table.concat(parts, " . ")
 end
 
 local function budgetText(task: any): string
@@ -1375,13 +1694,13 @@ local function budgetText(task: any): string
     local parts: { string } = {}
     if minutes ~= nil then table.insert(parts, tostring(minutes) .. " min") end
     if tokens ~= nil and tokens > 0 then table.insert(parts, tostring(tokens) .. " tokens") end
-    if #parts == 0 then return "—" end
-    return table.concat(parts, " · ")
+    if #parts == 0 then return "-" end
+    return table.concat(parts, " . ")
 end
 
 local function taskDuration(task: any): string
     local started = tonumber(task.started_at or task.startedAt)
-    if started == nil then return "—" end
+    if started == nil then return "-" end
     local ended = tonumber(task.ended_at or task.endedAt)
     local stop = ended or (os.time() * 1000)
     return formatDuration(stop - started)
@@ -1399,21 +1718,21 @@ local function executionSection(env: any, task: any): UiNode
         local reads = stringList(touches.read)
         local writes = stringList(touches.write)
         if #reads > 0 or #writes > 0 then
-            touchSummary = tostring(#reads) .. " read · " .. tostring(#writes) .. " write"
+            touchSummary = tostring(#reads) .. " read . " .. tostring(#writes) .. " write"
             touchHelp = "read: " .. table.concat(reads, ", ") .. "\nwrite: " .. table.concat(writes, ", ")
         end
     end
     local session = asString(task.session)
     return ui.col({ w = "full", gap = 4 }, {
         sectionLabel("Execution"),
-        infoRow("Dependencies", if depends ~= "" then depends else "—"),
-        infoRow("Locks", if #locks > 0 then table.concat(locks, ", ") else (if task.isolation == "worktree" then "worktree (no project locks)" else "—")),
+        infoRow("Dependencies", if depends ~= "" then depends else "-"),
+        infoRow("Locks", if #locks > 0 then table.concat(locks, ", ") else (if task.isolation == "worktree" then "worktree (no project locks)" else "-")),
         infoRow("Lease", leaseText(task)),
-        infoRow("Updated", if updated ~= nil then formatTime(updated) else "—"),
+        infoRow("Updated", if updated ~= nil then formatTime(updated) else "-"),
         infoRow("Budget", budgetText(task)),
-        infoRow("Started", if task.started_at ~= nil then formatTime(task.started_at) else "—"),
+        infoRow("Started", if task.started_at ~= nil then formatTime(task.started_at) else "-"),
         infoRow("Duration", taskDuration(task)),
-        infoRow("Session", if session ~= "" then shortID(session) else "—", session),
+        infoRow("Session", if session ~= "" then shortID(session) else "-", session),
         infoRow("Touches", touchSummary, touchHelp),
     })
 end
@@ -1466,7 +1785,17 @@ local function eventList(env: any): UiNode
 end
 
 local function emptyDetail(hasTasks: boolean): UiNode
-    return ui.col({ w = "full", gap = 6, pad = 24, center = true, minH = 220 }, {
+    return ui.col({
+        w = "full",
+        gap = 7,
+        pad = 24,
+        radius = 8,
+        fill = "surface-1",
+        border = "border-weak",
+        borderWidth = 1,
+        center = true,
+        minH = 220,
+    }, {
         ui.icon("status", { size = 20, color = "icon-weaker" }),
         text(if hasTasks then "Select a task" else "No task selected", {
             size = 14,
@@ -1584,11 +1913,14 @@ local function stackedBody(env: any, v: View, showCounts: boolean): UiNode
         w = "full",
         grow = 1,
         minH = 0,
-        gap = 14,
+        gap = 0,
         px = 16,
         pb = 20,
+        align = "center",
         scrollY = true,
-    }, children)
+    }, {
+        ui.col({ w = "full", maxW = 560, gap = 14 }, children),
+    })
 end
 
 -- ------------------------------------------------------------- states -----
@@ -1596,7 +1928,7 @@ end
 local function loadingBox(): UiNode
     return ui.col({ w = "full", maxW = 460, gap = 8, pad = 24, center = true }, {
         ui.loader(),
-        text("Loading AgentKaban…", { size = 12, color = "text-weak" }),
+        text("Loading AgentKaban...", { size = 12, color = "text-weak" }),
     })
 end
 
@@ -1623,20 +1955,56 @@ function errorBox(env: any, v: View, message: string): UiNode
     })
 end
 
-local function emptyBox(env: any, v: View): UiNode
-    return ui.col({ w = "full", maxW = 520, gap = 10, pad = 28, center = true }, {
-        text("No AgentKaban board in this folder", { size = 14, weight = "semibold", color = "text-strong" }),
-        ui.text(
-            "Start a lead session and delegate work with the kaban tools; the board will appear here.",
-            { size = 12, color = "text-weak", wrap = true, textAlign = "center" }
-        ),
-        ui.button({
-            text = "Refresh",
+local function emptyBox(env: any, v: View, mode: string, props: PanelProps): UiNode
+    local boards = boardList(env)
+    local otherBoards = mode == "session" and hasOtherBoards(env, props.sessionId)
+    local title = "No session board selected"
+    local guidance = "Choose a session in the header, or refresh to load the board list."
+    if mode == "session" then
+        title = "No board for this session"
+        if otherBoards then
+            guidance = "Other boards in this folder are available in the all-sessions view."
+        else
+            guidance = "Start this session's board with the kaban tools; it will appear here."
+        end
+    elseif #boards == 0 then
+        title = "No AgentKaban boards in this folder"
+        guidance = "Start a lead session and delegate work with the kaban tools; the board will appear here."
+    end
+
+    local actions: { UiNode } = {}
+    if otherBoards then
+        table.insert(actions, ui.button({
+            text = "View all sessions",
             size = "small",
-            variant = "neutral",
-            w = 140,
-            onPress = v:Handler(function() env.refresh() end),
-        }),
+            variant = "primary",
+            w = 160,
+            onPress = v:Handler(function() env.setMode("all") end),
+        }))
+    end
+    table.insert(actions, ui.button({
+        text = "Refresh",
+        size = "small",
+        variant = "neutral",
+        w = 140,
+        onPress = v:Handler(function() env.refresh() end),
+    }))
+
+    return ui.col({
+        w = "full",
+        maxW = 520,
+        gap = 10,
+        pad = 28,
+        radius = 8,
+        fill = "surface-1",
+        border = "border-weak",
+        borderWidth = 1,
+        center = true,
+    }, {
+        ui.icon("status", { size = 20, color = "icon-weaker" }),
+        text(title, { size = 14, weight = "semibold", color = "text-strong" }),
+        ui.text(guidance, { size = 12, color = "text-weak", wrap = true, textAlign = "center" }),
+        ui.row({ align = "center", gap = 8, wrap = true }, actions),
     })
 end
 
@@ -1651,24 +2019,42 @@ local function stateBody(node: UiNode): UiNode
     }, { node })
 end
 
+-- The all mode owns its whole body: the sessions strip, the five lanes and the
+-- lane scrollers all live in kanban.luau. The panel only adds the usual error
+-- box above it when the board RPC failed.
+local function allBody(env: any, v: View, props: PanelProps): UiNode
+    local children: { UiNode } = {}
+    if env.state.error then
+        table.insert(children, ui.col({ w = "full", px = 16, pt = 12 }, {
+            errorBox(env, v, env.state.error),
+        }))
+    end
+    table.insert(children, kanban.render(env, v, props))
+    return ui.col({ key = "all-mode-body", w = "full", grow = 1, minH = 0, gap = 0 }, children)
+end
+
 -- ------------------------------------------------------------- render -----
 
 function view.render(env: any, v: View, props: PanelProps): UiNode?
+    local mode = currentMode(env)
     local version = table.concat({
         tostring(env.changed:Version()),
         tostring(props.placement),
         tostring(props.sessionId),
         tostring(props.width),
         tostring(props.height),
+        mode,
     }, ":")
     return v:Memo("agentkaban-panel", version, function()
-        local board = env.selectedBoard()
+        local board = if mode == "all" then nil else env.selectedBoard()
         local body: UiNode
 
         if not env.state.loaded and not env.state.error then
             body = stateBody(loadingBox())
+        elseif mode == "all" then
+            body = allBody(env, v, props)
         elseif env.state.loaded and not board and not env.state.error then
-            body = stateBody(emptyBox(env, v))
+            body = stateBody(emptyBox(env, v, mode, props))
         elseif not board and env.state.error then
             body = stateBody(errorBox(env, v, env.state.error))
         else

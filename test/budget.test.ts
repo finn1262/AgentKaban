@@ -86,26 +86,85 @@ describe("estimateTaskTokens", () => {
 })
 
 describe("creationAllowed", () => {
-  it("allows creation below the hourly limit", () => {
+  it("allows a batch that fits below the hourly limit", () => {
     const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 59 } }, { max_tasks_per_hour: 60 })
     expect(creationAllowed(board, T0 + 1)).toEqual({ ok: true })
+    expect(creationAllowed(board, T0 + 1, 1)).toEqual({ ok: true })
   })
 
-  it("denies with rate_limit at the limit inside the window", () => {
+  it("denies a batch that would overshoot the limit and reports the allowance", () => {
+    const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 59 } }, { max_tasks_per_hour: 60 })
+    expect(creationAllowed(board, T0 + 1, 2)).toEqual({
+      ok: false,
+      reason: "rate_limit",
+      remaining: 1,
+      requested: 2,
+      limit: 60,
+    })
+  })
+
+  it("denies a single request at the limit inside the window", () => {
     const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 60 } }, { max_tasks_per_hour: 60 })
-    expect(creationAllowed(board, T0 + 1)).toEqual({ ok: false, reason: "rate_limit" })
-    expect(creationAllowed(board, T0 + WINDOW_MS - 1)).toEqual({ ok: false, reason: "rate_limit" })
+    expect(creationAllowed(board, T0 + 1)).toEqual({
+      ok: false,
+      reason: "rate_limit",
+      remaining: 0,
+      requested: 1,
+      limit: 60,
+    })
+    expect(creationAllowed(board, T0 + WINDOW_MS - 1, 1)).toEqual({
+      ok: false,
+      reason: "rate_limit",
+      remaining: 0,
+      requested: 1,
+      limit: 60,
+    })
+  })
+
+  it("allows a batch that exactly fills the remaining allowance", () => {
+    const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 58 } }, { max_tasks_per_hour: 60 })
+    expect(creationAllowed(board, T0 + 1, 2)).toEqual({ ok: true })
+
+    const empty = makeBoard({ counters: { window_started_at: T0, window_tasks: 0 } }, { max_tasks_per_hour: 60 })
+    expect(creationAllowed(empty, T0 + 1, 60)).toEqual({ ok: true })
+  })
+
+  it("rejects a batch larger than the hourly cap even with a fresh window", () => {
+    const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 0 } }, { max_tasks_per_hour: 60 })
+    expect(creationAllowed(board, T0 + 1, 61)).toEqual({
+      ok: false,
+      reason: "rate_limit",
+      remaining: 60,
+      requested: 61,
+      limit: 60,
+    })
   })
 
   it("rolls the window over after one hour", () => {
     const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 500 } }, { max_tasks_per_hour: 60 })
     expect(creationAllowed(board, T0 + WINDOW_MS)).toEqual({ ok: true })
+    expect(creationAllowed(board, T0 + WINDOW_MS, 60)).toEqual({ ok: true })
     expect(creationAllowed(board, T0 + WINDOW_MS + 1)).toEqual({ ok: true })
+    expect(creationAllowed(board, T0 + WINDOW_MS + 1, 61)).toEqual({
+      ok: false,
+      reason: "rate_limit",
+      remaining: 60,
+      requested: 61,
+      limit: 60,
+    })
   })
 
   it("allows after a backwards clock jump instead of wedging the board", () => {
     const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 60 } }, { max_tasks_per_hour: 60 })
     expect(creationAllowed(board, T0 - 1)).toEqual({ ok: true })
+    expect(creationAllowed(board, T0 - 1, 60)).toEqual({ ok: true })
+  })
+
+  it("does not mutate the board counters", () => {
+    const board = makeBoard({ counters: { window_started_at: T0, window_tasks: 59 } }, { max_tasks_per_hour: 60 })
+    const before = JSON.stringify(board)
+    creationAllowed(board, T0 + 1, 2)
+    expect(JSON.stringify(board)).toBe(before)
   })
 })
 

@@ -2,16 +2,29 @@ import { readFile, readdir } from "node:fs/promises"
 import { join } from "node:path"
 import { isTerminal, type Board, type BoardStatus, type Check, type ModelRef, type Preset, type Status, type Task } from "../core/types"
 import { describeEvent, type KabanEvent } from "../core/events"
-import { normalizeConfig } from "../core/config"
+import { normalizeConfig, presetPatch } from "../core/config"
+import { withConfig } from "../core/reducer"
 import { normalizeTaskRef, resolveTaskRef } from "../core/ids"
 import { confinePath } from "../core/paths"
-import { BoardStore, type EventInput } from "../store/board-store"
+import { BoardStore, readBoardLockOwner, type EventInput } from "../store/board-store"
+import { readSnapshot } from "../store/snapshot"
 import { compileBrief } from "./brief"
 import { creationAllowed, dispatchAllowed, estimateTaskTokens } from "./budget"
+import { IdempotencyCache } from "./idempotency"
 import { createLease, expired, needsNudge, renewLease } from "./leases"
 import { LockTable } from "./locks"
 import { Notifier } from "./notifier"
-import { validateAmend, validateDrafts, validateProgress, validateResult, type DraftTask } from "./policy"
+import {
+  validateAmend,
+  validateAnswer,
+  validateBlock,
+  validateDrafts,
+  validateNote,
+  validateProgress,
+  validateResult,
+  validateRetryNote,
+  type DraftTask,
+} from "./policy"
 import { criticalPath, selectRunnable, unblockTasks } from "./scheduler"
 import { formatVerification, verifyTask } from "./verifier"
 import type {
@@ -65,6 +78,10 @@ const DEFAULT_STATUS_PAGE = 20
 const DEFAULT_LOG_LINES = 40
 const REVIEW_TIMEOUT_MS = 120_000
 const REVIEW_POLL_MS = 2_000
+/** Terminal task worktrees kept for a retry are swept after this idle window. */
+const WORKTREE_RETENTION_MS = 24 * 60 * 60_000
+/** A failed removal is retried by the sweep after this short backoff. */
+const WORKTREE_REMOVE_RETRY_MS = 60_000
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 const clean = (value: string | undefined): string => (value ?? "").replace(/\s+/g, " ").trim()
@@ -79,6 +96,8 @@ export interface KabanManagerOptions {
   worktrees?: WorktreeHost
   verifier?: VerifierRunner
   clock?: Clock
+  /** Maximum completed idempotent call results to keep. Defaults to 500. */
+  idempotencyLimit?: number
   /** Resolve the lead session's project directory. Never guessed inside the manager. */
   resolveDirectory?(sessionID: string): Promise<string | undefined> | string | undefined
   onChanged?(boardID: string, kind: string): void
@@ -87,6 +106,10 @@ export interface KabanManagerOptions {
 interface WorktreeEntry {
   directory: string
   handle: WorktreeHandle
+  /** Set while a remove() call is in flight so the same worktree is never removed twice. */
+  removing?: boolean
+  /** When remove() last failed; the retention sweep retries after a short backoff. */
+  remove_failed_at?: number
 }
 
 interface Runtime {
@@ -96,6 +119,13 @@ interface Runtime {
   fixRounds: Map<string, number>
   /** Bounded findings shared by workers when config.share_findings is on. */
   findings: string[]
+}
+
+/** A board known only from its snapshot, without acquiring its lock. */
+interface ReadOnlyBoard {
+  board: Board
+  reason: string
+  ownerPid?: number
 }
 
 interface Binding {
@@ -139,10 +169,9 @@ function statsOf(board: Board): AwaitResult["stats"] {
   }
 }
 
-function summaryOf(runtime: Runtime): BoardSummaryView {
-  const board = runtime.store.state
+function summaryOf(board: Board): BoardSummaryView {
   const counts = countsOf(board)
-  return {
+  const summary: BoardSummaryView = {
     id: board.id,
     directory: board.directory,
     project: board.directory.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? board.directory,
@@ -161,6 +190,16 @@ function summaryOf(runtime: Runtime): BoardSummaryView {
     pausedReason: board.paused_reason,
     archivedAt: board.archived_at,
   }
+  // Archived boards are never writable, even when this process happens to hold the lock.
+  if (board.status === "archived") summary.readOnly = true
+  return summary
+}
+
+function readOnlySummary(board: ReadOnlyBoard): BoardSummaryView {
+  const summary = summaryOf(board.board)
+  summary.readOnly = true
+  if (board.ownerPid !== undefined) summary.ownerPid = board.ownerPid
+  return summary
 }
 
 function eventView(event: KabanEvent): EventView {
@@ -227,8 +266,12 @@ export class KabanManager implements KabanManagerApi {
   private readonly clock: Clock
   private readonly runtimes = new Map<string, Runtime>()
   private readonly opening = new Map<string, Promise<Runtime>>()
+  /** Board id -> project directory used by snapshot-only reads when no runtime exists. */
+  private readonly boardDirectories = new Map<string, string>()
+  /** Boards this process cannot open (archived or locked elsewhere); never holds their lock. */
+  private readonly readOnlyBoards = new Map<string, ReadOnlyBoard>()
   private readonly bindings = new Map<string, Binding>()
-  private readonly idempotency = new Map<string, unknown>()
+  private readonly idempotency: IdempotencyCache
   private readonly inflight = new Map<string, Promise<unknown>>()
   private readonly listeners = new Set<(boardID: string, kind: string) => void>()
   private readonly waiters = new Map<string, Set<() => void>>()
@@ -248,6 +291,7 @@ export class KabanManager implements KabanManagerApi {
     this.worktrees = options.worktrees
     this.verifier = options.verifier ?? { run: async () => ({ code: 1, output: "no verifier configured", timedOut: false }) }
     this.clock = options.clock ?? { now: () => Date.now() }
+    this.idempotency = new IdempotencyCache(options.idempotencyLimit)
     this.notifier = new Notifier({
       now: () => this.now(),
       debounce_ms: 2_000,
@@ -330,6 +374,10 @@ export class KabanManager implements KabanManagerApi {
 
   private async emit(runtime: Runtime, input: EventInput): Promise<KabanEvent> {
     const event = await runtime.store.append(input)
+    if (event.type === "board.status" && event.data.status === "archived") {
+      // An archived board is finished: replay state must not outlive it.
+      this.clearIdempotency(runtime.store.boardID)
+    }
     this.signal(runtime.store.boardID, event.type)
     return event
   }
@@ -371,9 +419,18 @@ export class KabanManager implements KabanManagerApi {
     await this.emit(runtime, input)
   }
 
+  private readOnlyError(boardID: string): Error | undefined {
+    const board = this.readOnlyBoards.get(boardID)
+    if (!board) return undefined
+    const owner = board.ownerPid === undefined ? "" : " (process " + board.ownerPid + ")"
+    return new Error(
+      "board " + boardID + " is read-only: " + board.reason + owner + "; actions are rejected in this window",
+    )
+  }
+
   private runtime(boardID: string): Runtime {
     const runtime = this.runtimes.get(boardID)
-    if (!runtime) throw new Error("no AgentKaban board for this session; call kaban_delegate first")
+    if (!runtime) throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
     return runtime
   }
 
@@ -389,6 +446,20 @@ export class KabanManager implements KabanManagerApi {
     return task
   }
 
+  /** Drop replay entries for one board, or the whole cache when no board is given. */
+  private clearIdempotency(boardID?: string): void {
+    if (boardID === undefined) {
+      this.idempotency.clear()
+      this.inflight.clear()
+      return
+    }
+    this.idempotency.clearBoard(boardID)
+    const prefix = boardID + "\u0000"
+    for (const key of this.inflight.keys()) {
+      if (key.startsWith(prefix)) this.inflight.delete(key)
+    }
+  }
+
   private async idempotent<T>(boardID: string, key: string | undefined, run: () => Promise<T>): Promise<T> {
     if (!key) return run()
     const cacheKey = boardID + "\u0000" + key
@@ -397,7 +468,10 @@ export class KabanManager implements KabanManagerApi {
     if (pending) return pending as Promise<T>
     const promise = run()
       .then((value) => {
-        this.idempotency.set(cacheKey, value)
+        // A result that lands after archive/dispose must not repopulate the cache.
+        if (!this.disposed && this.runtimes.get(boardID)?.store.state.status !== "archived") {
+          this.idempotency.set(cacheKey, boardID, value)
+        }
         return value
       })
       .finally(() => {
@@ -424,7 +498,18 @@ export class KabanManager implements KabanManagerApi {
 
   private requireLead(sessionID: string): Runtime {
     const runtime = this.runtimes.get(sessionID)
-    if (!runtime) throw new Error("this session does not own an AgentKaban board; the lead must call kaban_delegate")
+    if (!runtime) {
+      throw this.readOnlyError(sessionID) ?? new Error("this session does not own an AgentKaban board; the lead must call kaban_delegate")
+    }
+    return runtime
+  }
+
+  /** Mutating lead actions must reject archived boards, even when this process owns the lock. */
+  private requireWritableLead(sessionID: string): Runtime {
+    const runtime = this.requireLead(sessionID)
+    if (runtime.store.state.status === "archived") {
+      throw new Error("board " + sessionID + " is archived and read-only; actions are rejected in this window")
+    }
     return runtime
   }
 
@@ -516,8 +601,10 @@ export class KabanManager implements KabanManagerApi {
     if (opening) return opening
     const promise = (async () => {
       const directory = directoryOverride ?? (await this.resolveDirectory(boardID))
+      this.boardDirectories.set(boardID, directory)
       const store = new BoardStore({ boardID, directory })
       const result = await store.open()
+      this.readOnlyBoards.delete(boardID)
       const runtime: Runtime = {
         store,
         locks: new LockTable(),
@@ -558,6 +645,70 @@ export class KabanManager implements KabanManagerApi {
     if (typeof handle.unref === "function") handle.unref()
   }
 
+  /** Read a board snapshot and lock owner without opening the store or taking a lock. */
+  private async inspectSnapshot(directory: string, boardID: string): Promise<ReadOnlyBoard | undefined> {
+    if (
+      !boardID ||
+      boardID === "." ||
+      boardID === ".." ||
+      boardID.endsWith(".") ||
+      /[\\/:]/.test(boardID) ||
+      /[\x00-\x1f]/.test(boardID)
+    ) {
+      return undefined
+    }
+    const root = join(directory, ".agentkaban", "boards", boardID)
+    let board: Board | undefined
+    try {
+      board = await readSnapshot(join(root, "snapshot.json"))
+    } catch {
+      return undefined
+    }
+    if (
+      !board ||
+      board.id !== boardID ||
+      !board.tasks ||
+      typeof board.tasks !== "object" ||
+      !board.config ||
+      typeof board.config !== "object" ||
+      !["active", "paused", "archived"].includes(board.status)
+    ) {
+      return undefined
+    }
+    const lock = await readBoardLockOwner(join(root, "board.lock"))
+    const reason = board.status === "archived" ? "archived" : lock ? "open in another window" : "snapshot-only view"
+    return {
+      board,
+      reason,
+      ...(lock === undefined ? {} : { ownerPid: lock.pid }),
+    }
+  }
+
+  private async inspectBoard(boardID: string): Promise<ReadOnlyBoard | undefined> {
+    const directories = new Set<string>()
+    const known = this.boardDirectories.get(boardID)
+    if (known) directories.add(known)
+    directories.add(this.options.directory)
+    for (const directory of directories) {
+      const inspection = await this.inspectSnapshot(directory, boardID)
+      if (inspection) return inspection
+    }
+    return undefined
+  }
+
+  private rememberReadOnly(board: ReadOnlyBoard): void {
+    this.readOnlyBoards.set(board.board.id, board)
+  }
+
+  private async readOnlyBoard(boardID: string): Promise<ReadOnlyBoard | undefined> {
+    const inspection = await this.inspectBoard(boardID)
+    if (inspection) {
+      this.rememberReadOnly(inspection)
+      return inspection
+    }
+    return this.readOnlyBoards.get(boardID)
+  }
+
   private async discover(directory: string): Promise<void> {
     const root = join(directory, ".agentkaban", "boards")
     let entries: string[]
@@ -569,10 +720,19 @@ export class KabanManager implements KabanManagerApi {
     }
     for (const boardID of entries) {
       if (this.runtimes.has(boardID)) continue
+      this.boardDirectories.set(boardID, directory)
+      const snapshot = await this.inspectSnapshot(directory, boardID)
+      // Archived boards stay visible through the snapshot, but must not be opened or locked.
+      if (snapshot?.board.status === "archived") {
+        this.rememberReadOnly(snapshot)
+        continue
+      }
       try {
         await this.ensureBoard(boardID, directory)
       } catch {
-        /* a locked or corrupt board is reported when it is opened explicitly */
+        // A locked or otherwise unavailable board remains listable from its snapshot.
+        if (snapshot) this.rememberReadOnly(snapshot)
+        else this.readOnlyBoards.delete(boardID)
       }
     }
   }
@@ -610,10 +770,18 @@ export class KabanManager implements KabanManagerApi {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.clearIdempotency()
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
     this.notifier.dispose()
     for (const runtime of this.runtimes.values()) {
+      // Stop live workers before closing so no checkout disappears under a session.
+      for (const task of Object.values(runtime.store.state.tasks)) {
+        if (task.status !== "running" || !task.session) continue
+        await this.sessions.interrupt({ sessionID: task.session }).catch(() => undefined)
+      }
+      // Closing the board drops every checkout it still tracks.
+      await this.removeAllWorktrees(runtime, "dispose")
       await runtime.store.close().catch(() => undefined)
     }
     this.runtimes.clear()
@@ -622,6 +790,7 @@ export class KabanManager implements KabanManagerApi {
   private async tick(): Promise<void> {
     if (this.disposed) return
     for (const runtime of [...this.runtimes.values()]) {
+      await this.sweepWorktrees(runtime)
       const board = runtime.store.state
       if (!isActive(board)) continue
       for (const task of expired(board, this.now())) {
@@ -714,6 +883,70 @@ export class KabanManager implements KabanManagerApi {
     const entry: WorktreeEntry = { directory: handle.directory, handle }
     runtime.worktrees.set(task.id, entry)
     return { directory: entry.directory, worktree: entry }
+  }
+
+  /**
+   * Remove one tracked worktree. The entry is marked while the host call runs so a
+   * concurrent transition or sweep never issues a second remove for the same
+   * directory. Failures are recorded as a note and leave the entry tracked so a
+   * later sweep can retry; they never escape into a task transition.
+   */
+  private async removeWorktree(
+    runtime: Runtime,
+    taskID: string,
+    reason: "done" | "cancelled" | "retention" | "archive" | "dispose",
+  ): Promise<boolean> {
+    const entry = runtime.worktrees.get(taskID)
+    if (!entry || entry.removing) return false
+    entry.removing = true
+    try {
+      await entry.handle.remove()
+      runtime.worktrees.delete(taskID)
+      return true
+    } catch (error) {
+      entry.removing = false
+      entry.remove_failed_at = this.now()
+      const task = runtime.store.state.tasks[taskID]
+      await this.appendNote(
+        runtime,
+        task,
+        "worktree cleanup failed for " + taskID + " (" + reason + "): " + messageOf(error),
+        "error",
+      ).catch(() => undefined)
+      return false
+    }
+  }
+
+  private async removeAllWorktrees(
+    runtime: Runtime,
+    reason: "archive" | "dispose",
+  ): Promise<void> {
+    for (const taskID of [...runtime.worktrees.keys()]) {
+      await this.removeWorktree(runtime, taskID, reason)
+    }
+  }
+
+  /**
+   * Retention sweep for worktrees that outlive their task: terminal tasks older
+   * than WORKTREE_RETENTION_MS (failed worktrees are kept that long for a retry)
+   * plus prompt retries of removals that failed earlier. Running and waiting
+   * tasks are never swept because a worker session may still use their checkout.
+   */
+  private async sweepWorktrees(runtime: Runtime): Promise<void> {
+    const board = runtime.store.state
+    const now = this.now()
+    for (const [taskID, entry] of [...runtime.worktrees]) {
+      if (entry.removing) continue
+      const task = board.tasks[taskID]
+      if (task) {
+        if (!isTerminal(task.status)) continue
+        const ended = task.ended_at ?? task.updated_at
+        const retryRemoval =
+          entry.remove_failed_at !== undefined && now - entry.remove_failed_at >= WORKTREE_REMOVE_RETRY_MS
+        if (!retryRemoval && now - ended < WORKTREE_RETENTION_MS) continue
+      }
+      await this.removeWorktree(runtime, taskID, "retention")
+    }
   }
 
   private async dispatch(runtime: Runtime, task: Task): Promise<void> {
@@ -838,30 +1071,55 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async delegate(sessionID: string, input: DelegateInput): Promise<DelegateResult> {
+    if (!this.runtimes.has(sessionID) && this.readOnlyBoards.has(sessionID)) {
+      throw this.readOnlyError(sessionID) ?? new Error("board is read-only")
+    }
     const runtime = await this.ensureBoard(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       let board = runtime.store.state
       if (board.status === "paused") throw new Error("board is paused: " + (board.paused_reason ?? "repair required"))
       if (board.status === "archived") throw new Error("board is archived")
       const patch: Record<string, unknown> = {}
-      if (input.preset && input.preset !== board.preset) patch.preset = input.preset
-      if (typeof input.share_findings === "boolean") patch.share_findings = input.share_findings
-      if (Object.keys(patch).length) {
-        await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch } })
-        board = runtime.store.state
+      if (input.preset && input.preset !== board.preset) {
+        Object.assign(patch, { preset: input.preset }, presetPatch(input.preset))
       }
-      const rate = creationAllowed(board, this.now())
-      if (!rate.ok) throw new Error("creation rate limit reached: " + (rate.reason ?? "try later"))
+      if (typeof input.share_findings === "boolean") patch.share_findings = input.share_findings
+      // Validate against the proposed config first. Emitting board.config before the
+      // batch is accepted would let a rejected delegation change the board policy.
+      const proposed = Object.keys(patch).length ? withConfig(board, patch as never) : board
       const resolved = await this.resolveAgentDrafts(board.directory, input.tasks as DraftTask[])
       if (resolved.errors.length) {
         throw new Error("delegation rejected:\n" + resolved.errors.slice(0, 12).map((error) => "  " + error).join("\n"))
       }
-      const validated = validateDrafts(board, resolved.tasks, this.now())
+      const validated = validateDrafts(proposed, resolved.tasks, this.now())
       if (!validated.ok || !validated.tasks) {
         const lines = validated.errors
           .slice(0, 12)
           .map((error) => "  " + (error.index === undefined ? "" : "task " + (error.index + 1) + " ") + (error.field ?? "") + ": " + error.message)
         throw new Error("delegation rejected:\n" + lines.join("\n") + (validated.errors.length > 12 ? "\n  (" + (validated.errors.length - 12) + " more)" : ""))
+      }
+      // The whole batch must fit: validateDrafts may not change the count, but using the
+      // created tasks keeps the check tied to what is actually about to be written.
+      const rate = creationAllowed(proposed, this.now(), validated.tasks.length)
+      if (!rate.ok) {
+        const remaining = rate.remaining ?? 0
+        const requested = rate.requested ?? validated.tasks.length
+        const limit = rate.limit ?? proposed.config.max_tasks_per_hour
+        throw new Error(
+          "creation rate limit reached: " +
+            requested +
+            " task" +
+            (requested === 1 ? "" : "s") +
+            " requested but only " +
+            remaining +
+            " of " +
+            limit +
+            " remain in this hour; try again after the window resets",
+        )
+      }
+      if (Object.keys(patch).length) {
+        await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch } })
+        board = runtime.store.state
       }
       const created: DelegateTaskResult[] = []
       for (const task of validated.tasks) {
@@ -994,9 +1252,9 @@ export class KabanManager implements KabanManagerApi {
       .filter((task): task is Task => !!task)
       .map((task) => {
         const item: AwaitItem = { id: task.id, title: task.title, status: task.status, agent: task.agent }
-        if (task.result?.digest) item.digest = task.result.digest
+        if (input.include !== "status" && task.result?.digest) item.digest = task.result.digest
         const progress = progressLine(task)
-        if (progress) item.progress = progress
+        if (input.include !== "digests" && progress) item.progress = progress
         if (task.waiting_reason) item.waiting_reason = task.waiting_reason
         return item
       })
@@ -1058,11 +1316,22 @@ export class KabanManager implements KabanManagerApi {
       if (task.description) row.description = task.description
       const progress = progressLine(task)
       if (progress) row.progress = progress
+      if (input.verbose) {
+        if (task.lease) {
+          row.lease = {
+            session: task.lease.session,
+            expires_at: task.lease.expires_at,
+            nudges: task.lease.nudges,
+          }
+        }
+        row.budget = { ...task.budget }
+        if (task.verification) row.verification = task.verification
+      }
       return row
     })
     const counts = countsOf(board)
-    const lines = rows.map(
-      (row) =>
+    const lines = rows.map((row) => {
+      let line =
         row.id +
         " P" +
         row.priority +
@@ -1072,8 +1341,21 @@ export class KabanManager implements KabanManagerApi {
         row.agent +
         " " +
         row.title +
-        (row.detail ? " - " + row.detail : ""),
-    )
+        (row.detail ? " - " + row.detail : "")
+      if (row.lease) line += " [lease " + row.lease.session + " until " + row.lease.expires_at + "]"
+      if (row.verification) {
+        line +=
+          " [verify " +
+          (row.verification.passed ? "pass" : "fail") +
+          " " +
+          row.verification.checks.filter((entry) => entry.ok).length +
+          "/" +
+          row.verification.checks.length +
+          "]"
+      }
+      if (row.budget && Object.keys(row.budget).length) line += " [budget " + JSON.stringify(row.budget) + "]"
+      return line
+    })
     const next = start + slice.length < filtered.length ? start + slice.length : undefined
     const body = [
       "board " + board.id + " " + board.status + " preset=" + board.preset,
@@ -1098,7 +1380,7 @@ export class KabanManager implements KabanManagerApi {
     const task = this.resolveTask(board, input.task)
     const fields = input.fields && input.fields.length ? input.fields : []
     const wantsProgress = fields.includes("progress")
-    const events = (await runtime.store.readEvents(1, 5000)).events
+    const events = (await runtime.store.readAllEvents())
       .filter((event) => event.task === task.id)
       .map(eventView)
     const sections: string[] = [oneLineTask(task)]
@@ -1161,11 +1443,13 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async answer(sessionID: string, input: AnswerInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
       if (task.status !== "waiting_lead") throw new Error(task.id + " is " + task.status + "; only a waiting_lead task can be answered")
+      const answerCheck = validateAnswer(input.answer)
+      if (!answerCheck.ok) throw new Error("answer rejected:\n" + answerCheck.errors.join("\n"))
       const patch: Partial<Omit<Task, "id" | "status">> = {}
       if (input.amend) {
         const check = validateAmend(task, input.amend as Record<string, unknown>, board)
@@ -1185,7 +1469,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async amend(sessionID: string, input: AmendInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
@@ -1221,7 +1505,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async message(sessionID: string, input: MessageInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const task = this.resolveTask(runtime.store.state, input.task)
       if (task.status !== "running" || !task.session) throw new Error(task.id + " is not running; use kaban_answer or kaban_amend")
@@ -1240,13 +1524,15 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async retry(sessionID: string, input: RetryInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
       if (!["waiting_lead", "failed", "cancelled"].includes(task.status)) {
         throw new Error(task.id + " is " + task.status + "; only waiting_lead, failed or cancelled tasks can be retried")
       }
+      const noteCheck = validateRetryNote(input.note)
+      if (!noteCheck.ok) throw new Error("retry rejected:\n" + noteCheck.errors.join("\n"))
       if (task.attempt >= board.config.attempt_cap) {
         throw new Error(task.id + " reached attempt cap " + board.config.attempt_cap + "; amend it or delegate a new task")
       }
@@ -1267,7 +1553,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async cancel(sessionID: string, input: CancelInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
@@ -1299,6 +1585,8 @@ export class KabanManager implements KabanManagerApi {
         await this.appendStatus(runtime, current, "cancelled", "lead")
         runtime.locks.remove(id)
         if (current.session) this.bindings.delete(current.session)
+        // Cancelling may discard uncommitted work, so the checkout is disposable.
+        await this.removeWorktree(runtime, id, "cancelled")
         cancelled.push(id)
       }
       void this.schedule(sessionID).catch(() => undefined)
@@ -1311,7 +1599,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async halt(sessionID: string, input: HaltInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       if (board.status === "paused") return { ok: true, text: "board already paused" }
@@ -1336,25 +1624,31 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async setPreset(sessionID: string, preset: Preset): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
-    await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch: { preset } } })
+    const runtime = this.requireWritableLead(sessionID)
+    await this.emit(runtime, {
+      type: "board.config",
+      actor: "lead",
+      data: { patch: { preset, ...presetPatch(preset) } },
+    })
     void this.schedule(sessionID).catch(() => undefined)
     return { ok: true, text: this.decorate(sessionID, "preset set to " + preset) }
   }
 
   async note(sessionID: string, input: NoteInput): Promise<ActionResult> {
     const { runtime, task } = this.requireWorker(sessionID)
-    const words = input.text.trim() ? input.text.trim().split(/\s+/).length : 0
-    if (words > 500) throw new Error("note is " + words + " words; cap is 500")
-    await this.appendNote(runtime, task, input.text, input.finding ? "finding" : "note", "worker")
-    const lease = task.lease ? renewLease(task.lease, this.now(), runtime.store.state.config.lease_ms) : undefined
-    if (lease) await this.emit(runtime, { type: "task.patch", actor: "worker", task: task.id, data: { patch: { lease } } })
-    if (input.finding && runtime.store.state.config.share_findings) {
-      runtime.findings.unshift(task.id + ": " + clean(input.text))
-      runtime.findings.splice(5)
-      this.notify(runtime.store.boardID, "finding " + task.id + ": " + clean(input.text), "deferred")
-    }
-    return { ok: true, task: runtime.store.state.tasks[task.id], text: this.decorate(runtime.store.boardID, "noted " + task.id) }
+    return this.idempotent(runtime.store.boardID, input.idempotency_key, async () => {
+      const check = validateNote(input.text)
+      if (!check.ok) throw new Error("note rejected:\n" + check.errors.join("\n"))
+      await this.appendNote(runtime, task, input.text, input.finding ? "finding" : "note", "worker")
+      const lease = task.lease ? renewLease(task.lease, this.now(), runtime.store.state.config.lease_ms) : undefined
+      if (lease) await this.emit(runtime, { type: "task.patch", actor: "worker", task: task.id, data: { patch: { lease } } })
+      if (input.finding && runtime.store.state.config.share_findings) {
+        runtime.findings.unshift(task.id + ": " + clean(input.text))
+        runtime.findings.splice(5)
+        this.notify(runtime.store.boardID, "finding " + task.id + ": " + clean(input.text), "deferred")
+      }
+      return { ok: true, task: runtime.store.state.tasks[task.id], text: this.decorate(runtime.store.boardID, "noted " + task.id) }
+    })
   }
 
   async progress(sessionID: string, input: ProgressInput): Promise<ActionResult> {
@@ -1471,6 +1765,8 @@ export class KabanManager implements KabanManagerApi {
       })
       runtime.locks.remove(task.id)
       this.bindings.delete(sessionID)
+      // The worker has submitted its result; its checkout is no longer needed.
+      await this.removeWorktree(runtime, task.id, "done")
       const verified = verification ? " verified " + verification.checks.filter((item) => item.ok).length + "/" + verification.checks.length : ""
       this.notify(runtime.store.boardID, "done " + task.id + " '" + task.title + "' digest: " + clean(input.result.digest) + verified, "deferred")
       void this.schedule(runtime.store.boardID).catch(() => undefined)
@@ -1563,6 +1859,8 @@ export class KabanManager implements KabanManagerApi {
   async block(sessionID: string, input: BlockInput): Promise<ActionResult> {
     const { runtime, task } = this.requireWorker(sessionID)
     return this.idempotent(runtime.store.boardID, input.idempotency_key, async () => {
+      const check = validateBlock({ reason: input.reason, evidence: input.evidence })
+      if (!check.ok) throw new Error("block rejected:\n" + check.errors.join("\n"))
       await this.appendNote(runtime, task, "blocked: " + input.reason + (input.evidence ? " | evidence: " + input.evidence : ""), "error")
       await this.appendStatus(runtime, task, "waiting_lead", "worker", "blocked", {
         question: { text: input.reason + (input.evidence ? " (" + input.evidence + ")" : "") },
@@ -1576,13 +1874,39 @@ export class KabanManager implements KabanManagerApi {
 
   async boards(directory?: string): Promise<BoardSummaryView[]> {
     if (directory) await this.discover(directory)
-    return [...this.runtimes.values()]
-      .map(summaryOf)
-      .sort((left, right) => right.updatedAt - left.updatedAt)
+    const views = [...this.runtimes.values()].map((runtime) => summaryOf(runtime.store.state))
+    const seen = new Set(views.map((view) => view.id))
+    for (const boardID of this.boardDirectories.keys()) {
+      if (seen.has(boardID) || this.runtimes.has(boardID)) continue
+      const inspection = await this.readOnlyBoard(boardID).catch(() => undefined)
+      if (!inspection) continue
+      views.push(readOnlySummary(inspection))
+      seen.add(boardID)
+    }
+    return views.sort((left, right) => right.updatedAt - left.updatedAt)
   }
 
   async boardView(boardID: string): Promise<BoardDetailView> {
-    const runtime = this.runtime(boardID)
+    const runtime = this.runtimes.get(boardID)
+    if (runtime) return this.liveBoardView(runtime)
+    const readOnly = await this.readOnlyBoard(boardID)
+    if (!readOnly) {
+      throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
+    }
+    const board = readOnly.board
+    const agents = await this.catalog(board.directory)
+    return {
+      board: readOnlySummary(readOnly),
+      config: board.config,
+      agents,
+      tasks: Object.values(board.tasks).sort((left, right) => compareIDs(left.id, right.id)),
+      events: [],
+      locks: [],
+      critical_path: criticalPath(board),
+    }
+  }
+
+  private async liveBoardView(runtime: Runtime): Promise<BoardDetailView> {
     const board = runtime.store.state
     const agents = await this.catalog(board.directory)
     const events: EventView[] = []
@@ -1596,7 +1920,7 @@ export class KabanManager implements KabanManagerApi {
       isolation: holder.isolation,
     }))
     return {
-      board: summaryOf(runtime),
+      board: summaryOf(board),
       config: board.config,
       agents,
       tasks: Object.values(board.tasks).sort((left, right) => compareIDs(left.id, right.id)),
@@ -1607,16 +1931,33 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async taskView(boardID: string, taskID: string): Promise<{ task: Task; events: EventView[] }> {
-    const runtime = this.runtime(boardID)
+    const runtime = this.runtimes.get(boardID)
+    if (!runtime) {
+      const readOnly = await this.readOnlyBoard(boardID)
+      if (!readOnly) {
+        throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
+      }
+      const task = readOnly.board.tasks[taskID]
+      if (!task) throw new Error("unknown task " + taskID)
+      return { task, events: [] }
+    }
     const board = runtime.store.state
     const task = board.tasks[taskID]
     if (!task) throw new Error("unknown task " + taskID)
-    const events = (await runtime.store.readEvents(1, 5000)).events.filter((event) => event.task === task.id).map(eventView)
+    const events = (await runtime.store.readAllEvents()).filter((event) => event.task === task.id).map(eventView)
     return { task, events }
   }
 
   async events(boardID: string, cursor?: number, limit?: number): Promise<{ events: EventView[]; next?: number }> {
-    const runtime = this.runtime(boardID)
+    const runtime = this.runtimes.get(boardID)
+    if (!runtime) {
+      const readOnly = await this.readOnlyBoard(boardID)
+      if (!readOnly) {
+        throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
+      }
+      // Snapshot-only views have no event log tail; paging stays empty by design.
+      return { events: [] }
+    }
     const page = await runtime.store.readEvents(cursor ?? 1, limit ?? 50)
     return { events: page.events.map(eventView), ...(page.next === undefined ? {} : { next: page.next }) }
   }
@@ -1640,11 +1981,8 @@ export class KabanManager implements KabanManagerApi {
     return { ok: result.ok }
   }
 
-  async rpcHalt(boardID: string, keep_results?: boolean): Promise<{ ok: boolean }> {
-    const result = await this.halt(boardID, {
-      keep_results: keep_results ?? true,
-      reason: "halted from AgentKaban UI",
-    })
+  async rpcHalt(boardID: string): Promise<{ ok: boolean }> {
+    const result = await this.halt(boardID, { reason: "halted from AgentKaban UI" })
     return { ok: result.ok }
   }
 
@@ -1754,6 +2092,15 @@ export class KabanManager implements KabanManagerApi {
   async leadGone(sessionID: string): Promise<void> {
     const runtime = this.runtimes.get(sessionID)
     if (!runtime) return
+    // Stop every live worker before its checkout disappears.
+    for (const task of Object.values(runtime.store.state.tasks)) {
+      if (task.status !== "running") continue
+      if (task.session) await this.sessions.interrupt({ sessionID: task.session }).catch(() => undefined)
+      await this.appendStatus(runtime, task, "cancelled", "engine")
+      runtime.locks.remove(task.id)
+      if (task.session) this.bindings.delete(task.session)
+    }
+    this.clearIdempotency(runtime.store.boardID)
     const board = runtime.store.state
     if (board.status !== "archived") {
       await this.emit(runtime, {
@@ -1762,12 +2109,8 @@ export class KabanManager implements KabanManagerApi {
         data: { status: "archived", reason: "lead session ended" },
       })
     }
-    for (const task of Object.values(runtime.store.state.tasks)) {
-      if (task.status !== "running") continue
-      if (task.session) await this.sessions.interrupt({ sessionID: task.session }).catch(() => undefined)
-      await this.appendStatus(runtime, task, "cancelled", "engine")
-      runtime.locks.remove(task.id)
-    }
+    // Archiving ends the board lifecycle: no checkout outlives it.
+    await this.removeAllWorktrees(runtime, "archive")
   }
 }
 

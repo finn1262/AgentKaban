@@ -13,6 +13,12 @@ export const ESTIMATE_MAX = 50_000
 export interface BudgetDecision {
   ok: boolean
   reason?: string
+  /** Tasks still allowed in the current creation window. Present on rate_limit rejections. */
+  remaining?: number
+  /** Tasks requested by this delegation batch. Present on rate_limit rejections. */
+  requested?: number
+  /** Configured hourly creation cap. Present on rate_limit rejections. */
+  limit?: number
 }
 
 export interface BudgetRemaining {
@@ -41,16 +47,20 @@ export function estimateTaskTokens(task: Task): number {
 }
 
 /**
- * Creation rate check. Only the rolling window is consulted; session budgets are
- * enforced at dispatch time, when the estimated cost is known.
+ * Creation rate check for a batch. Only the rolling window is consulted; session
+ * budgets are enforced at dispatch time, when the estimated cost is known. The whole
+ * batch must fit in the remaining allowance so one delegate call cannot overshoot the
+ * hourly limit. A requested count above the cap is rejected even in a fresh window.
  */
-export function creationAllowed(board: Board, now: number): BudgetDecision {
+export function creationAllowed(board: Board, now: number, requested = 1): BudgetDecision {
+  const limit = board.config.max_tasks_per_hour
   const started = board.counters.window_started_at
   const elapsed = now - started
   const windowElapsed = !Number.isFinite(elapsed) || elapsed < 0 || elapsed >= WINDOW_MS
-  if (windowElapsed) return { ok: true }
-  if (board.counters.window_tasks >= board.config.max_tasks_per_hour) {
-    return { ok: false, reason: "rate_limit" }
+  const used = windowElapsed ? 0 : board.counters.window_tasks
+  const remaining = Math.max(0, limit - used)
+  if (requested > remaining) {
+    return { ok: false, reason: "rate_limit", remaining, requested, limit }
   }
   return { ok: true }
 }

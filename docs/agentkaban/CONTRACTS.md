@@ -109,8 +109,9 @@ export class BoardStore {
   get state(): Board
   open(): Promise<{ board: Board; warnings: string[] }>
   append(input: EventInput): Promise<KabanEvent>          // assigns seq + at, fsyncs, reduces
-  appendMany(inputs: EventInput[]): Promise<KabanEvent[]>
-  readEvents(cursor?: number, limit?: number): Promise<{ events: KabanEvent[]; next?: number }>
+  appendMany(inputs: EventInput[]): Promise<KabanEvent[]> // one buffered log write + one fsync
+  readEvents(cursor?: number, limit?: number): Promise<{ events: KabanEvent[]; next?: number }> // page clamp: 200
+  readAllEvents(): Promise<KabanEvent[]>                    // complete in-memory history, incl. archive
   logTail(taskID: string, lines?: number): Promise<string>
   writeArtifact(taskID: string, name: string, content: string): Promise<string> // returns project-relative ref
   artifactRef(taskID: string, name: string): string
@@ -123,14 +124,27 @@ export class BoardStore {
 ```
 
 - Location: `<project>/.agentkaban/boards/<boardID>/`
-  with `events.jsonl`, `snapshot.json`, `artifacts/`, `logs/<task>.tail`, `board.md`,
-  `board.lock`.
+  with `events.jsonl`, `events.archive.jsonl`, `snapshot.json`, `artifacts/`,
+  `logs/<task>.tail`, `board.md`, `board.lock`.
 - Single in-process write queue. Windows retry for snapshot rename. `board.lock` only
   stops a second server process from owning the board.
-- Snapshot every 50 events or 30 seconds, whichever is first. Export `board.md` on change
-  (best effort; failure is a warning, not a board failure).
-- `open()` creates the board (via `board.created`) when the log is empty, using the
-  lead session id and directory passed to the constructor.
+- `readEvents` is the UI paging contract and clamps a page to 200 events. `readAllEvents`
+  returns the complete in-memory history (archive + active) after queued appends drain;
+  `kaban_get` and `taskView` use it so older task events are not hidden by the page clamp.
+- Snapshot every 50 events or 30 seconds, whichever is first. Export `board.md` on change,
+  debounced by 250 ms; `snapshot()`, `exportMarkdown()`, `flush()`, and `close()` flush it
+  deterministically (best effort; failure is a warning, not a board failure).
+- After a snapshot at seq S is durable, accumulated events `<= S` are moved from
+  `events.jsonl` to `events.archive.jsonl` once at least 200 of them are pending. The
+  archive is written atomically first and the active log is then replaced atomically, so
+  a crash can only duplicate events (deduped on open), never lose them. Recovery uses the
+  snapshot plus the active tail; history reads merge archive + active.
+- The archive keeps the newest 5000 entries (`archiveMaxEntries`); older history is
+  dropped because the snapshot already represents that state. This bounds retention at
+  the cost of not being able to replay very old events. `open()` creates the board (via
+  `board.created`) when the log and archive are empty, using the lead session id and
+  directory passed to the constructor; an unreadable archive without a snapshot fails
+  loudly instead of resetting the board.
 
 ### `src/engine/locks.ts`
 
@@ -200,6 +214,10 @@ export function validateProgress(input: { summary: string; step?: string; percen
 
 - Validate aliases unique, cycles, deps exist, path confinement, touches, budgets,
   depth, model tier, review/autonomy. Risk high forces ask + verify.
+- `validateResult` matches every `changes[].path` against `touches.write`
+  (empty write rejects reported changes; read-only paths fail). This is
+  reported-change enforcement on textual paths, not a symlink sandbox. Artifacts
+  are refs: only project-root confinement applies, not `touches.write`.
 - Digest 60 words, summary 300 words, `assume` requires at least one assumption field
   (may be empty only when nothing was assumed).
 
@@ -357,7 +375,11 @@ export interface AgentCatalog {
 
 Tool rules:
 - Identity from `context.sessionID`; reject mismatches with a structured error string.
-- Every mutating call accepts `idempotency_key`.
+- Every mutating call accepts `idempotency_key`, including `kaban_note`; a replay is a no-op.
+- Input and result caps are enforced by both JSON Schema and policy: `goal` and `answer` <= 20k chars;
+  `note` <= 500 words and 4k chars; `retry.note` <= 2k; `block.evidence` <= 4k; result strings <= 4k;
+  result paths <= 1k; result arrays are capped at 500 changes/artifacts, 100 verification entries, and
+  50 assumptions/followups.
 - Responses are compact, token-capped, and end with a `more` cursor when truncated.
 - Return `{ content }`. Do not throw for validation errors the model can fix; return
   `isError: true` content with a clear next step where the host supports it.
@@ -373,6 +395,29 @@ cancel, halt, note, progress, done, ask, block, boards, boardView, taskView, eve
 rpcAnswer, rpcRetry, rpcCancel, rpcHalt, rpcResume, rpcSetPreset, summary,
 sessionIdle, leadIdle, compactionDigest, onChanged`.
 No other module should implement orchestration.
+
+
+- Worktree lifecycle: `done` and `cancelled` remove the task checkout after the
+  transition. `failed` and `waiting_lead` keep it for a retry; a retry reuses the
+  live checkout or creates a fresh one when it is gone. Archive/`leadGone` and
+  `dispose` interrupt live workers and remove every checkout for the board. The tick
+  sweep retries failed removals after a short backoff and drops terminal checkouts
+  older than 24h. Removal failures are board notes; they never fail a transition.
+
+
+### Multi-window and read-only boards
+
+- Discovery reads `snapshot.json` before opening a board. A board whose snapshot says
+  `status: "archived"` is never opened or locked at startup.
+- When another process holds `board.lock`, or the board is archived, `boards()` exposes a
+  snapshot-only summary with optional `readOnly: true` and `ownerPid`. No lock is taken.
+- `boardView()` falls back to the snapshot when no runtime is loaded: `config`, `tasks` and
+  `critical_path` come from the snapshot, `events` and `locks` are empty, and
+  `board.readOnly` is true. `taskView()` serves the snapshot task with no events; `events()`
+  returns an empty page. Mutating actions fail with a read-only error because no lock is held.
+- Snapshot views can lag the owning process by up to the last snapshot interval. They are
+  informational; the owning process remains the only writer.
+
 
 ### Plugin entry
 

@@ -27,6 +27,20 @@ import type {
 
 type Schema = JsonSchema.JsonSchema
 
+/** Shared input caps. Policy mirrors these so direct manager calls stay safe. */
+const PATH_LIMIT = 1000
+const STRING_LIMIT = 4000
+const GOAL_LIMIT = 20_000
+const ANSWER_LIMIT = 20_000
+const NOTE_LIMIT = 4000
+const EVIDENCE_LIMIT = 4000
+const RETRY_NOTE_LIMIT = 2000
+const CHANGES_LIMIT = 500
+const ARTIFACTS_LIMIT = 500
+const VERIFICATION_LIMIT = 100
+const ASSUMPTIONS_LIMIT = 50
+const FOLLOWUPS_LIMIT = 50
+
 /** Tool names owned by the lead session. */
 export const LEAD_TOOL_NAMES = [
   "kaban_delegate",
@@ -167,7 +181,6 @@ export interface CancelInput {
 
 export interface HaltInput {
   reason?: string
-  keep_results?: boolean
   idempotency_key?: string
 }
 
@@ -207,7 +220,6 @@ export interface AskInput {
 export interface BlockInput {
   reason: string
   evidence?: string
-  depends_on?: string[]
   idempotency_key?: string
 }
 
@@ -366,7 +378,7 @@ const delegateTask = {
       maxLength: 500,
       description: "Short lead-facing summary of the task, distinct from the goal.",
     },
-    goal: { type: "string", minLength: 1 },
+    goal: { type: "string", minLength: 1, maxLength: GOAL_LIMIT },
     alias: {
       type: "string",
       pattern: "^[A-Za-z0-9_-]{1,32}$",
@@ -461,7 +473,7 @@ export const awaitInput = {
     include: {
       type: "string",
       enum: ["digests", "status"],
-      description: "digests includes result digests; status returns compact task rows.",
+      description: "digests returns result digests; status returns live progress. Omit for both.",
     },
   },
   required: ["wait_for"],
@@ -531,7 +543,7 @@ const answerAmend = {
   type: "object",
   description: "Optional task changes applied with the answer before the worker resumes.",
   properties: {
-    goal: { type: "string", minLength: 1 },
+    goal: { type: "string", minLength: 1, maxLength: GOAL_LIMIT },
     touches,
     budget,
     accept,
@@ -545,7 +557,7 @@ export const answerInput = {
     "Answer a waiting worker's question and optionally amend the task before it resumes.",
   properties: {
     task: taskRef,
-    answer: { type: "string", minLength: 1 },
+    answer: { type: "string", minLength: 1, maxLength: ANSWER_LIMIT },
     amend: answerAmend,
     idempotency_key: idempotencyKey,
   },
@@ -564,7 +576,7 @@ const amendPatch = {
       maxLength: 500,
       description: "Replacement short summary of the task.",
     },
-    goal: { type: "string", minLength: 1 },
+    goal: { type: "string", minLength: 1, maxLength: GOAL_LIMIT },
     context_refs: {
       ...stringList,
       description: "Replacement context refs; confined paths or URLs.",
@@ -613,7 +625,12 @@ export const retryInput = {
   description: "Requeue a waiting, failed or cancelled task with optional feedback and a new worker session.",
   properties: {
     task: taskRef,
-    note: { type: "string", minLength: 1, description: "Short feedback shown to the next worker." },
+    note: {
+      type: "string",
+      minLength: 1,
+      maxLength: RETRY_NOTE_LIMIT,
+      description: "Short feedback shown to the next worker.",
+    },
     changes: {
       type: "array",
       items: { type: "string", minLength: 1 },
@@ -648,10 +665,9 @@ export const cancelInput = {
 export const haltInput = {
   type: "object",
   description:
-    "Pause the whole board. Running workers are not interrupted; their results are kept unless keep_results is false.",
+    "Pause the whole board. Running workers are not interrupted; their results are kept.",
   properties: {
-    reason: { type: "string", minLength: 1 },
-    keep_results: { type: "boolean", default: true },
+    reason: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
     idempotency_key: idempotencyKey,
   },
   additionalProperties: false,
@@ -708,7 +724,8 @@ export const noteInput = {
     text: {
       type: "string",
       minLength: 1,
-      description: "At most 500 words.",
+      maxLength: NOTE_LIMIT,
+      description: "At most 500 words and 4000 characters.",
     },
     finding: {
       type: "boolean",
@@ -723,7 +740,7 @@ export const noteInput = {
 const change = {
   type: "object",
   properties: {
-    path: { type: "string", minLength: 1 },
+    path: { type: "string", minLength: 1, maxLength: PATH_LIMIT },
     op: { type: "string", enum: ["add", "mod", "del"] },
   },
   required: ["path", "op"],
@@ -733,9 +750,9 @@ const change = {
 const verification = {
   type: "object",
   properties: {
-    check: { type: "string", minLength: 1 },
+    check: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
     ok: { type: "boolean" },
-    output_ref: { type: "string", minLength: 1 },
+    output_ref: { type: "string", minLength: 1, maxLength: PATH_LIMIT },
   },
   required: ["check", "ok"],
   additionalProperties: false,
@@ -744,8 +761,8 @@ const verification = {
 const followup = {
   type: "object",
   properties: {
-    title: { type: "string", minLength: 1 },
-    why: { type: "string", minLength: 1 },
+    title: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
+    why: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
   },
   required: ["title", "why"],
   additionalProperties: false,
@@ -758,36 +775,43 @@ const doneResult = {
     digest: {
       type: "string",
       minLength: 1,
+      maxLength: STRING_LIMIT,
       description: "At most 60 words.",
     },
     summary: {
       type: "string",
       minLength: 1,
+      maxLength: STRING_LIMIT,
       description: "At most 300 words. Reference artifacts instead of pasting content.",
     },
     changes: {
       type: "array",
       items: change,
-      description: "Files added, modified or deleted.",
+      maxItems: CHANGES_LIMIT,
+      description: "Files added, modified or deleted. Every path must match a task touches.write glob.",
     },
     artifacts: {
       type: "array",
-      items: { type: "string", minLength: 1 },
-      description: "Project-relative artifact refs, never inline bulk text.",
+      items: { type: "string", minLength: 1, maxLength: PATH_LIMIT },
+      maxItems: ARTIFACTS_LIMIT,
+      description: "Project-relative artifact refs, never inline bulk text. Refs are not writes and are not checked against touches.write.",
     },
     verification: {
       type: "array",
       items: verification,
+      maxItems: VERIFICATION_LIMIT,
       description: "Acceptance checks run and their outcomes.",
     },
     assumptions: {
       type: "array",
-      items: { type: "string", minLength: 1 },
+      items: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
+      maxItems: ASSUMPTIONS_LIMIT,
       description: "Assumptions made under autonomy=assume.",
     },
     followups: {
       type: "array",
       items: followup,
+      maxItems: FOLLOWUPS_LIMIT,
       description: "Proposed follow-up work for the lead to schedule.",
     },
   },
@@ -812,10 +836,10 @@ export const askInput = {
   description:
     "Ask the lead a question and pause the task. This is a terminal call for this attempt; the lead answers with kaban_answer.",
   properties: {
-    question: { type: "string", minLength: 1 },
+    question: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
     options: {
       type: "array",
-      items: { type: "string", minLength: 1 },
+      items: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
       minItems: 2,
       maxItems: 5,
       description: "Two to five concrete choices.",
@@ -823,6 +847,7 @@ export const askInput = {
     recommended: {
       type: "string",
       minLength: 1,
+      maxLength: STRING_LIMIT,
       description: "The option the worker recommends. Must be one of options when provided.",
     },
     idempotency_key: idempotencyKey,
@@ -836,16 +861,12 @@ export const blockInput = {
   description:
     "Report a blocker and pause the task. This is a terminal call for this attempt.",
   properties: {
-    reason: { type: "string", minLength: 1 },
+    reason: { type: "string", minLength: 1, maxLength: STRING_LIMIT },
     evidence: {
       type: "string",
       minLength: 1,
+      maxLength: EVIDENCE_LIMIT,
       description: "Short evidence or an artifact ref; never paste large output.",
-    },
-    depends_on: {
-      type: "array",
-      items: taskRef,
-      description: "Tasks that must finish first, when the blocker is another task.",
     },
     idempotency_key: idempotencyKey,
   },

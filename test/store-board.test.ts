@@ -228,6 +228,117 @@ describe("BoardStore", () => {
     expect(all.events[4]?.type).toBe("task.note")
   })
 
+  it("batches appendMany into one log write while preserving prefix semantics", async () => {
+    const dir = await tempDir()
+    const store = createStore(dir)
+    await store.open()
+
+    await store.appendMany([budget(1), budget(2), budget(3), budget(4), budget(5)])
+    expect(store.state.last_seq).toBe(6)
+
+    const lines = (await readFile(join(store.root, "events.jsonl"), "utf8")).trim().split("\n")
+    expect(lines).toHaveLength(6)
+    expect(lines.map((line) => (JSON.parse(line) as { seq: number }).seq)).toEqual([1, 2, 3, 4, 5, 6])
+  })
+
+  it("debounces board.md and flushes it on export, snapshot, and close", async () => {
+    const dir = await tempDir()
+    const store = createStore(dir, { markdownDebounceMs: 60_000 })
+    await store.open()
+    const file = join(store.root, "board.md")
+
+    await store.append(taskCreated(makeTask({ title: "Debounced task" })))
+    expect(await readFile(file, "utf8")).not.toContain("Debounced task")
+
+    await store.exportMarkdown()
+    expect(await readFile(file, "utf8")).toContain("Debounced task")
+
+    await store.append(note("before snapshot"))
+    expect(await readFile(file, "utf8")).not.toContain("before snapshot")
+    await store.snapshot()
+    expect(await readFile(file, "utf8")).toContain("before snapshot")
+
+    await store.append(note("before close"))
+    expect(await readFile(file, "utf8")).not.toContain("before close")
+    await store.close()
+    expect(await readFile(file, "utf8")).toContain("before close")
+  })
+
+  it("flushes a pending debounced board.md through flush()", async () => {
+    const dir = await tempDir()
+    const store = createStore(dir, { markdownDebounceMs: 60_000 })
+    await store.open()
+    await store.append(taskCreated(makeTask({ title: "Flush task" })))
+
+    await store.flush()
+
+    expect(await readFile(join(store.root, "board.md"), "utf8")).toContain("Flush task")
+  })
+
+  it("archives snapshot-covered events and recovers from an older snapshot plus archive", async () => {
+    const dir = await tempDir()
+    const options = { snapshotEvery: 100, archiveEvery: 2, archiveMaxEntries: 100 }
+    const store = createStore(dir, options)
+    await store.open()
+    await store.append(taskCreated(makeTask({ title: "Archived task" })))
+    await store.append(note("first archived note"))
+    await store.snapshot()
+    const olderSnapshot = await readFile(join(store.root, "snapshot.json"), "utf8")
+
+    await store.append(note("after the snapshot one"))
+    await store.append(note("after the snapshot two"))
+    await store.close()
+
+    const archiveText = await readFile(join(store.root, "events.archive.jsonl"), "utf8")
+    expect(archiveText.trim().split("\n")).toHaveLength(5)
+    expect(await readFile(join(store.root, "events.jsonl"), "utf8")).toBe("")
+
+    await writeFile(join(store.root, "snapshot.json"), olderSnapshot, "utf8")
+    const reopened = createStore(dir, options)
+    const { board, warnings } = await reopened.open()
+    expect(warnings).toEqual([])
+    expect(board.last_seq).toBe(5)
+    expect(board.tasks["T-1"]?.title).toBe("Archived task")
+
+    const history = await reopened.readAllEvents()
+    expect(history.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5])
+    expect(history.map((event) => event.type)).toEqual([
+      "board.created",
+      "task.created",
+      "task.note",
+      "task.note",
+      "task.note",
+    ])
+    const page = await reopened.readEvents(1, 200)
+    expect(page.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5])
+    await reopened.close()
+  })
+
+  it("bounds the archive to the newest entries without breaking recovery", async () => {
+    const dir = await tempDir()
+    const options = { snapshotEvery: 1, archiveEvery: 1, archiveMaxEntries: 3 }
+    const store = createStore(dir, options)
+    await store.open()
+    await store.appendMany(Array.from({ length: 6 }, (_, index) => budget(index + 1)))
+    await store.close()
+
+    const archiveText = await readFile(join(store.root, "events.archive.jsonl"), "utf8")
+    const archived = archiveText
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { seq: number })
+    expect(archived.map((event) => event.seq)).toEqual([5, 6, 7])
+    expect(await readFile(join(store.root, "events.jsonl"), "utf8")).toBe("")
+
+    const reopened = createStore(dir, options)
+    const { board, warnings } = await reopened.open()
+    expect(warnings).toEqual([])
+    expect(board.last_seq).toBe(7)
+    expect(board.budget.tokens).toBe(21)
+    expect((await reopened.readAllEvents()).map((event) => event.seq)).toEqual([5, 6, 7])
+    await reopened.close()
+  })
+
   it("close flushes appends that were queued before it", async () => {
     const dir = await tempDir()
     const store = createStore(dir)
@@ -344,6 +455,31 @@ describe("BoardStore", () => {
 
     const capped = await store.readEvents(1, 999)
     expect(capped.events).toHaveLength(6)
+  })
+
+  it("readAllEvents returns complete task history beyond the readEvents page clamp", async () => {
+    const dir = await tempDir()
+    const store = createStore(dir)
+    await store.open()
+    await store.append(taskCreated())
+    const noteCount = 260
+    await store.appendMany(Array.from({ length: noteCount }, (_, index) => note("history " + (index + 1))))
+
+    const page = await store.readEvents(1, 5000)
+    expect(page.events).toHaveLength(200)
+    expect(page.next).toBe(201)
+
+    const all = await store.readAllEvents()
+    expect(all).toHaveLength(noteCount + 2)
+    expect(all.map((event) => event.seq)).toEqual(
+      Array.from({ length: noteCount + 2 }, (_, index) => index + 1),
+    )
+    const taskEvents = all.filter((event) => event.task === "T-1")
+    expect(taskEvents).toHaveLength(noteCount)
+    expect(taskEvents[taskEvents.length - 1]).toMatchObject({
+      type: "task.note",
+      data: { text: "history " + noteCount },
+    })
   })
 
   it("tolerates and repairs a truncated final line", async () => {

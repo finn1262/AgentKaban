@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest"
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const view = readFileSync(join(root, "rune", "view.luau"), "utf8")
+const init = readFileSync(join(root, "rune", "init.luau"), "utf8")
+const kanban = readFileSync(join(root, "rune", "kanban.luau"), "utf8")
 const docs = readFileSync(join(root, "docs", "agentkaban", "rune-ui.md"), "utf8")
 
 describe("AgentKaban Rune panel layout", () => {
@@ -84,6 +86,77 @@ describe("AgentKaban Rune panel layout", () => {
     expect(view).toMatch(/text\s*=\s*if paused then "Resume" else "Halt"/)
     expect(view).toContain('"Refresh"')
     expect(view).toMatch(/HEADER_COUNTS_MIN_WIDTH\s*=\s*700/)
+  })
+
+  it("adds the three view modes and routes all sessions to the kanban body", () => {
+    // The header selector is three real buttons, one per mode, with the active
+    // button primary and the others ghost.
+    expect(view).toMatch(/local kanban = require\("(?:@self|\.)\/kanban"\)/)
+    expect(view).toMatch(/id = "session", label = "This session"/)
+    expect(view).toMatch(/id = "all", label = "All sessions"/)
+    expect(view).toMatch(/id = "specific", label = "Specific"/)
+    expect(view).toContain('key = "mode-" .. id')
+    expect(view).toMatch(/variant = if active then "primary" else "ghost"/)
+    expect(view).toContain("env.setMode(id)")
+    expect(view).toContain("kanban.render(env, v, props)")
+    expect(view).toContain("local function allBoardTasks(env: any): { any }")
+    expect(view).toContain("env.allDetails")
+  })
+
+  it("keeps board-specific header controls out of the all-sessions mode", () => {
+    expect(view).toContain("local board = if allMode then nil else env.selectedBoard()")
+    expect(view).toMatch(/if board then[\s\S]{0,120}?table\.insert\(top, presetSelect/)
+    expect(view).toMatch(/if board then[\s\S]{0,160}?text = if paused then "Resume" else "Halt"/)
+    expect(view).toContain('text("All sessions"')
+    expect(view).toContain('countBadge("sessions"')
+    expect(view).toMatch(/archivedBoards > 0 then[\s\S]{0,180}?"archived session"/)
+  })
+
+  it("renders the Session picker only in specific mode and keeps mode-aware empty states", () => {
+    const pickerStart = view.indexOf("local function boardPicker")
+    const pickerEnd = view.indexOf("local function headerBoardName")
+    expect(pickerStart).toBeGreaterThan(-1)
+    expect(pickerEnd).toBeGreaterThan(pickerStart)
+    const picker = view.slice(pickerStart, pickerEnd)
+    expect(picker).toContain('if mode ~= "specific" then return nil end')
+    expect(picker).toContain('label = "Session"')
+    expect(picker).not.toMatch(/#boards\s*>\s*1/)
+
+    expect(view).toContain('"No board for this session"')
+    expect(view).toContain('"No AgentKaban boards in this folder"')
+    expect(view).toContain('"View all sessions"')
+    expect(view).toContain('env.setMode("all")')
+    expect(view).toContain("hasOtherBoards(env, props.sessionId)")
+  })
+
+  it("defaults init state to session mode and exposes the mode callbacks", () => {
+    expect(init).toContain('mode = "session" :: string')
+    expect(init).toContain('allDetails = {} :: { any }')
+    expect(init).toContain('allFailures = 0 :: number')
+    expect(init).toContain("mode = function() return state.mode end")
+    expect(init).toContain("allDetails = function() return state.allDetails end")
+    expect(init).toContain("allFailures = function() return state.allFailures end")
+    expect(init).toContain("setMode = setMode,")
+    expect(init).toContain("openBoard = openBoard,")
+    expect(init).toContain("openTask = openTask,")
+    expect(init).toContain("pcall(api.board, Server, board.id)")
+    expect(init).toContain("failures += 1")
+    expect(kanban).toContain("function kanban.render(env: any, v: View, props: PanelProps): UiNode")
+  })
+
+  it("documents view modes, the default session behavior and the aggregate board", () => {
+    expect(docs).toContain("## View modes")
+    expect(docs).toContain("### This session (default)")
+    expect(docs).toContain("### All sessions")
+    expect(docs).toContain("### Specific")
+    expect(docs).toContain("This session")
+    expect(docs).toContain("All sessions")
+    expect(docs).toContain("Specific")
+    expect(docs).toContain("No board for this session")
+    expect(docs).toContain("View all sessions")
+    expect(docs).toContain("No sessions on the board")
+    expect(docs).toContain("Session picker")
+    expect(docs).toContain("40 cards")
   })
 
   it("defines split and stacked bodies with independent pane scrolls", () => {

@@ -1708,7 +1708,8 @@
   }
 
   .akb-edge--active {
-    stroke-dasharray: none;
+    stroke-dasharray: 4 5;
+    animation: none;
   }
 }
 

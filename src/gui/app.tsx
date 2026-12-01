@@ -5,7 +5,6 @@ import type { BoardDetailView, BoardSummaryView, EventView } from "../rpc"
 import type { Preset } from "../core/types"
 import type { definition } from "./definition"
 import {
-  MAX_EVENTS,
   boardDotStatus,
   boardName,
   budgetPercentage,
@@ -80,6 +79,11 @@ export function App(props: AppProps) {
     if (!board) return "No board selected."
     if (board.status === "paused") return corrupt() ? "This board is corrupt and paused." : pausedReason() || "This board is paused."
     if (board.status === "archived") return "This board is archived."
+    if (board.readOnly) {
+      return board.ownerPid
+        ? "This board is open in another AgentKaban window (process " + board.ownerPid + ")."
+        : "This board is read-only."
+    }
     return ""
   })
   const budgetPercent = createMemo(() => {
@@ -99,7 +103,7 @@ export function App(props: AppProps) {
     return percent === undefined ? {} : ({ "--akb-budget": percent + "%" } as JSX.CSSProperties)
   }
   const canRefresh = () => !busyAction() && !refreshing()
-  const hasMore = () => nextCursor() !== undefined && events().length < MAX_EVENTS
+  const hasMore = () => nextCursor() !== undefined
 
   let allToken = 0
   let boardToken = 0
@@ -107,6 +111,7 @@ export function App(props: AppProps) {
   let retryAttempt = 0
   let changeTimer: ReturnType<typeof setTimeout> | undefined
   let unsubscribe = () => {}
+  const changedBoards = new Set<string>()
 
   const hostDirectories = (): string[] => {
     const projects: (string | undefined)[] = []
@@ -167,21 +172,27 @@ export function App(props: AppProps) {
     const token = ++boardToken
     if (initial) setLoading(true)
     try {
+      const cursor = initial ? 1 : (nextCursor() ?? 1)
       const [next, page] = await Promise.all([
         api.board({ boardID: id }),
-        api.events({ boardID: id, limit: 100 }).catch(() => undefined),
+        api.events({ boardID: id, cursor, limit: 100 }).catch(() => undefined),
       ])
       if (token !== boardToken) return false
       setDetail(next)
+      setBoards((previous) => mergeBoards([next.board], previous))
       setHostReady(true)
       setError("")
       retryAttempt = 0
       if (initial) {
         setEvents(mergeEvents(page && page.events.length > 0 ? page.events : next.events))
-        setNextCursor(page?.next)
       } else {
-        setEvents((previous) => mergeEvents(next.events, previous))
+        // Continue from the stored cursor, or restart at 1 when the first page had no next.
+        // Updating the cursor keeps the middle range reachable through Load older.
+        setEvents((previous) => mergeEvents(page?.events, next.events, previous))
       }
+      // Always advance the cursor: an incremental reload must not hide the range between
+      // the initial page and the board-view tail.
+      if (page) setNextCursor(page.next)
       return true
     } catch (cause) {
       if (token === boardToken) {
@@ -301,16 +312,60 @@ export function App(props: AppProps) {
     }
   }
 
-  const onChanged = () => {
+  /**
+   * Refresh only what the changed board needs. The selected board is reloaded in place
+   * (detail plus one event page); summaries for other changed boards are refreshed from
+   * their own directory. Host discovery stays on the initial load and manual refresh.
+   */
+  const refreshChanged = async () => {
+    const ids = [...changedBoards]
+    changedBoards.clear()
+    if (ids.length === 0) return
+    const selected = boardID()
+    const selectedChanged = ids.includes(selected)
+    if (selectedChanged) await loadBoard(selected, false)
+
+    const known = boards()
+    const directories = new Set<string>()
+    const unknown: string[] = []
+    for (const id of ids) {
+      if (id === selected) continue
+      const board = known.find((value) => value.id === id)
+      if (board) directories.add(board.directory)
+      else unknown.push(id)
+    }
+    await Promise.allSettled([
+      ...[...directories].map(async (directory) => {
+        try {
+          const page = await api.boards({ directory })
+          setBoards((previous) => mergeBoards(page.boards, previous))
+        } catch {
+          /* keep the last good summary when one directory is unavailable */
+        }
+      }),
+      ...unknown.map(async (id) => {
+        try {
+          const value = await api.board({ boardID: id })
+          setBoards((previous) => mergeBoards([value.board], previous))
+        } catch {
+          /* a board this window cannot see should not break the stream */
+        }
+      }),
+    ])
+  }
+
+  const onChanged = (change: { boardID: string; kind: string }) => {
+    if (!change?.boardID) return
     if (!hostReady()) {
       retryAttempt = 0
       scheduleRetry(250)
       return
     }
+    changedBoards.add(change.boardID)
     if (changeTimer) clearTimeout(changeTimer)
     changeTimer = setTimeout(() => {
       changeTimer = undefined
-      void loadAll(false)
+      void refreshChanged()
     }, 140)
   }
 
@@ -321,6 +376,7 @@ export function App(props: AppProps) {
 
   onCleanup(() => {
     unsubscribe()
+    changedBoards.clear()
     if (changeTimer) clearTimeout(changeTimer)
     if (retryTimer) clearTimeout(retryTimer)
   })
@@ -332,6 +388,7 @@ export function App(props: AppProps) {
     lastSessionKey = key
     if (changeTimer) clearTimeout(changeTimer)
     changeTimer = undefined
+    changedBoards.clear()
     setBoardID("")
     setDetail(undefined)
     setEvents([])
@@ -392,7 +449,7 @@ export function App(props: AppProps) {
   const halt = () => {
     const id = boardID()
     if (!id) return
-    void runBoardAction("halt", () => api.halt({ boardID: id, keep_results: true }), ctx.t("toast.halted"))
+    void runBoardAction("halt", () => api.halt({ boardID: id }), ctx.t("toast.halted"))
   }
 
   const resume = () => {
@@ -570,7 +627,7 @@ export function App(props: AppProps) {
       </header>
 
       <div class="akb-body" inert={selectedTask() ? true : undefined}>
-        <nav class="akb-rail" aria-label={ctx.t("board.list")}>
+        <nav class="akb-rail" aria-label="Boards">
           <div class="akb-rail-title">{ctx.t("board.list")}</div>
           <For each={boards()}>
             {(board) => (

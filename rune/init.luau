@@ -26,8 +26,12 @@ return plugin.defineWindow(function(ctx)
         directory = nil :: string?,
         sessionID = nil :: string?,
         boards = {} :: { any },
+        mode = "session" :: string,
         boardID = nil :: string?,
+        specificBoardID = nil :: string?,
         detail = nil :: any,
+        allDetails = {} :: { any },
+        allFailures = 0 :: number,
         selectedTask = nil :: string?,
         summary = { boards = 0, running = 0, waitingLead = 0, done = 0, failed = 0 },
     }
@@ -49,9 +53,25 @@ return plugin.defineWindow(function(ctx)
         return nil
     end
 
-    local function chooseBoard(list: { any }, sessionID: string?): string?
+    local function isArchived(board: any): boolean
+        return type(board) == "table" and (board.status == "archived" or type(board.archivedAt) == "number")
+    end
+
+    -- Session mode is strict: only the board owned by this session, never a
+    -- fallback. Specific mode may fall back to the session board, then the
+    -- first live board, then the first board.
+    local function chooseSessionBoard(list: { any }, sessionID: string?): string?
+        local board = findBoard(list, sessionID)
+        return if board then board.id else nil
+    end
+
+    local function chooseSpecificBoard(list: { any }, sessionID: string?): string?
+        local current = findBoard(list, state.specificBoardID) or findBoard(list, state.boardID)
+        if current then return current.id end
+        local sessionBoard = findBoard(list, sessionID)
+        if sessionBoard then return sessionBoard.id end
         for _, board in ipairs(list) do
-            if board.id == sessionID then return board.id end
+            if not isArchived(board) then return board.id end
         end
         return if list[1] then list[1].id else nil
     end
@@ -113,30 +133,66 @@ return plugin.defineWindow(function(ctx)
                 if state.disposed or generation ~= state.generation then return end
                 state.boards = list
 
-                local id = state.boardID
-                if not id or not findBoard(list, id) then
-                    id = chooseBoard(list, sessionID)
-                end
-                state.boardID = id
+                if state.mode == "all" then
+                    -- Aggregate every non-archived board in RPC order. A failure
+                    -- only counts; it must not replace the boards that loaded.
+                    state.detail = nil
+                    local details = {}
+                    local failures = 0
+                    local live = 0
+                    local firstError: any = nil
+                    for _, board in ipairs(list) do
+                        if not isArchived(board) then
+                            live += 1
+                            local detailOk, detail = pcall(api.board, Server, board.id)
+                            if state.disposed or generation ~= state.generation then return end
+                            if detailOk and type(detail) == "table" then
+                                table.insert(details, detail)
+                            else
+                                failures += 1
+                                if firstError == nil then firstError = detail end
+                            end
+                        end
+                    end
+                    state.allDetails = details
+                    state.allFailures = failures
+                    if live > 0 and #details == 0 then
+                        state.error = tostring(firstError or "All session boards failed to load")
+                    else
+                        state.error = nil
+                    end
+                    state.loaded = true
+                else
+                    state.allDetails = {}
+                    state.allFailures = 0
+                    local id = state.boardID
+                    if state.mode == "session" then
+                        id = chooseSessionBoard(list, sessionID)
+                    else
+                        id = chooseSpecificBoard(list, sessionID)
+                        state.specificBoardID = id
+                    end
+                    state.boardID = id
 
-                if id then
-                    local detail = api.board(Server, id)
-                    if state.disposed or generation ~= state.generation then return end
-                    state.detail = detail
-                    local current = tasks()
-                    if state.selectedTask and not findTask(current, state.selectedTask) then
+                    if id then
+                        local detail = api.board(Server, id)
+                        if state.disposed or generation ~= state.generation then return end
+                        state.detail = detail
+                        local current = tasks()
+                        if state.selectedTask and not findTask(current, state.selectedTask) then
+                            state.selectedTask = nil
+                        end
+                        if not state.selectedTask then
+                            state.selectedTask = pickTask(current)
+                        end
+                    else
+                        state.detail = nil
                         state.selectedTask = nil
                     end
-                    if not state.selectedTask then
-                        state.selectedTask = pickTask(current)
-                    end
-                else
-                    state.detail = nil
-                    state.selectedTask = nil
-                end
 
-                state.loaded = true
-                state.error = nil
+                    state.loaded = true
+                    state.error = nil
+                end
             end)
 
             if generation == state.generation then
@@ -154,8 +210,12 @@ return plugin.defineWindow(function(ctx)
             state.generation += 1
             state.directory = props.directory
             state.sessionID = props.sessionId
+            state.mode = "session"
             state.boardID = nil
+            state.specificBoardID = nil
             state.detail = nil
+            state.allDetails = {}
+            state.allFailures = 0
             state.selectedTask = nil
             state.boards = {}
             state.loaded = false
@@ -165,6 +225,48 @@ return plugin.defineWindow(function(ctx)
         elseif not state.loaded and not state.loading and not state.error then
             refresh(true)
         end
+    end
+
+    -- Invalidate any in-flight refresh, then let refresh pick a board for the
+    -- current mode. No board data is mutated here; refresh owns every RPC read.
+    local function resetView()
+        state.generation += 1
+        state.loading = false
+        state.detail = nil
+        state.loaded = false
+        state.error = nil
+    end
+
+    local function setMode(mode: string)
+        if mode ~= "session" and mode ~= "all" and mode ~= "specific" then return end
+        if state.mode == mode then return end
+        if mode == "specific" and state.boardID ~= nil and not findBoard(state.boards, state.boardID) then
+            state.boardID = nil
+        end
+        state.mode = mode
+        resetView()
+        refresh(true)
+        changed:Fire()
+    end
+
+    local function openBoard(boardID: string)
+        state.mode = "specific"
+        state.boardID = boardID
+        state.specificBoardID = boardID
+        state.selectedTask = nil
+        resetView()
+        refresh(true)
+        changed:Fire()
+    end
+
+    local function openTask(boardID: string, taskID: string)
+        state.mode = "specific"
+        state.boardID = boardID
+        state.specificBoardID = boardID
+        state.selectedTask = taskID
+        resetView()
+        refresh(true)
+        changed:Fire()
     end
 
     local summaryLoading = false
@@ -210,7 +312,7 @@ return plugin.defineWindow(function(ctx)
         local board = selectedBoard()
         if not board then return end
         act("halt", function()
-            api.action(Server, "halt", { boardID = board.id, keep_results = true })
+            api.action(Server, "halt", { boardID = board.id })
         end)
     end
 
@@ -314,6 +416,9 @@ return plugin.defineWindow(function(ctx)
         state = state,
         changed = changed,
         boards = function() return state.boards end,
+        mode = function() return state.mode end,
+        allDetails = function() return state.allDetails end,
+        allFailures = function() return state.allFailures end,
         boardID = function() return state.boardID end,
         tasks = tasks,
         events = events,
@@ -324,15 +429,16 @@ return plugin.defineWindow(function(ctx)
         loading = function() return state.loading end,
         busy = function() return state.busy end,
         refresh = function() refresh(false) end,
+        setMode = setMode,
+        openBoard = openBoard,
+        openTask = openTask,
         selectBoard = function(id: string)
-            if state.boardID == id then return end
+            if state.mode == "specific" and state.boardID == id then return end
+            state.mode = "specific"
             state.boardID = id
+            state.specificBoardID = id
             state.selectedTask = nil
-            state.detail = nil
-            state.loaded = false
-            state.error = nil
-            state.generation += 1
-            state.loading = false
+            resetView()
             refresh(true)
             changed:Fire()
         end,

@@ -4,9 +4,13 @@ import type { Board, BoardConfig, Result, Task } from "../src/core/types"
 import {
   buildTask,
   validateAmend,
+  validateAnswer,
+  validateBlock,
   validateDrafts,
+  validateNote,
   validateProgress,
   validateResult,
+  validateRetryNote,
   type DraftTask,
 } from "../src/engine/policy"
 
@@ -40,6 +44,10 @@ function addTask(board: Board, draft: DraftTask, status: Task["status"] = "pendi
 
 function draft(title: string, goal = "do the work"): DraftTask {
   return { title, goal }
+}
+
+function taskWithTouches(touches: { read?: string[]; write?: string[] }): Task {
+  return buildTask(makeBoard(), { ...draft("Task"), touches }, 1)
 }
 
 function validResult(): Result {
@@ -292,6 +300,15 @@ describe("policy drafts", () => {
     expect(exact.ok).toBe(true)
   })
 
+  it("caps goals at 20000 characters", () => {
+    const tooLong = validateDrafts(makeBoard(), [draft("Goal", "x".repeat(20_001))], 1)
+    expect(tooLong.ok).toBe(false)
+    expect(tooLong.errors.some((error) => error.field === "goal" && /cap is 20000/.test(error.message))).toBe(true)
+
+    const exact = validateDrafts(makeBoard(), [draft("Goal", "x".repeat(20_000))], 1)
+    expect(exact.ok).toBe(true)
+  })
+
   it("requires continue_in to reference an existing terminal task", () => {
     const board = makeBoard()
     addTask(board, draft("Finished"), "done")
@@ -399,7 +416,7 @@ describe("policy progress", () => {
 
 describe("policy results", () => {
   it("accepts a valid result at the caps", () => {
-    const task = buildTask(makeBoard(), draft("Task"), 1)
+    const task = taskWithTouches({ write: ["src/**"] })
     expect(validateResult(task, validResult())).toEqual({ ok: true, errors: [] })
 
     const boundary: Result = { ...validResult(), digest: words(60), summary: words(300) }
@@ -407,7 +424,7 @@ describe("policy results", () => {
   })
 
   it("rejects digest and summary over their caps", () => {
-    const task = buildTask(makeBoard(), draft("Task"), 1)
+    const task = taskWithTouches({ write: ["src/**"] })
     const digest = validateResult(task, { ...validResult(), digest: words(61) })
     expect(digest.ok).toBe(false)
     expect(digest.errors.some((error) => /digest: is 61 words; cap is 60/.test(error))).toBe(true)
@@ -417,8 +434,84 @@ describe("policy results", () => {
     expect(summary.errors.some((error) => /summary: is 301 words; cap is 300/.test(error))).toBe(true)
   })
 
-  it("rejects malformed changes, artifacts, verification, and missing arrays", () => {
+  it("caps result arrays, paths and per-item strings", () => {
     const task = buildTask(makeBoard(), draft("Task"), 1)
+    const many = (count: number, make: (index: number) => unknown): unknown[] =>
+      Array.from({ length: count }, (_, index) => make(index))
+
+    const changes = validateResult(task, {
+      ...validResult(),
+      changes: many(501, (index) => ({ path: "src/f" + index + ".ts", op: "mod" })) as Result["changes"],
+    })
+    expect(changes.ok).toBe(false)
+    expect(changes.errors.some((error) => /changes: has 501 items; cap is 500/.test(error))).toBe(true)
+
+    const artifacts = validateResult(task, {
+      ...validResult(),
+      artifacts: many(501, (index) => "artifacts/" + index + ".md") as string[],
+    })
+    expect(artifacts.errors.some((error) => /artifacts: has 501 items; cap is 500/.test(error))).toBe(true)
+
+    const verification = validateResult(task, {
+      ...validResult(),
+      verification: many(101, () => ({ check: "test", ok: true })) as Result["verification"],
+    })
+    expect(verification.errors.some((error) => /verification: has 101 items; cap is 100/.test(error))).toBe(true)
+
+    const assumptions = validateResult(task, { ...validResult(), assumptions: many(51, () => "assumed") as string[] })
+    expect(assumptions.errors.some((error) => /assumptions: has 51 items; cap is 50/.test(error))).toBe(true)
+
+    const followups = validateResult(task, {
+      ...validResult(),
+      followups: many(51, () => ({ title: "T", why: "W" })) as Result["followups"],
+    })
+    expect(followups.errors.some((error) => /followups: has 51 items; cap is 50/.test(error))).toBe(true)
+
+    const path = validateResult(task, {
+      ...validResult(),
+      changes: [{ path: "a".repeat(1001), op: "mod" }],
+    })
+    expect(path.errors.some((error) => /changes\[0\]\.path: is 1001 characters; cap is 1000/.test(error))).toBe(true)
+
+    const check = validateResult(task, {
+      ...validResult(),
+      verification: [{ check: "x".repeat(4001), ok: true }],
+    })
+    expect(check.errors.some((error) => /verification\[0\]\.check: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const assumption = validateResult(task, { ...validResult(), assumptions: ["x".repeat(4001)] })
+    expect(assumption.errors.some((error) => /assumptions\[0\]: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const followup = validateResult(task, {
+      ...validResult(),
+      followups: [{ title: "x".repeat(4001), why: "ok" }],
+    })
+    expect(followup.errors.some((error) => /followups\[0\]\.title: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const followupWhy = validateResult(task, {
+      ...validResult(),
+      followups: [{ title: "ok", why: "x".repeat(4001) }],
+    })
+    expect(followupWhy.errors.some((error) => /followups\[0\]\.why: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const artifactPath = validateResult(task, { ...validResult(), artifacts: ["a".repeat(1001)] })
+    expect(artifactPath.errors.some((error) => /artifacts\[0\]: is 1001 characters; cap is 1000/.test(error))).toBe(true)
+
+    const outputRef = validateResult(task, {
+      ...validResult(),
+      verification: [{ check: "ok", ok: true, output_ref: "a".repeat(1001) }],
+    })
+    expect(outputRef.errors.some((error) => /verification\[0\]\.output_ref: is 1001 characters; cap is 1000/.test(error))).toBe(true)
+
+    const digest = validateResult(task, { ...validResult(), digest: "x".repeat(4001) })
+    expect(digest.errors.some((error) => /digest: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const summary = validateResult(task, { ...validResult(), summary: "x".repeat(4001) })
+    expect(summary.errors.some((error) => /summary: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+  })
+
+  it("rejects malformed changes, artifacts, verification, and missing arrays", () => {
+    const task = taskWithTouches({ write: ["src/**"] })
 
     const badChanges = validateResult(task, {
       ...validResult(),
@@ -453,6 +546,120 @@ describe("policy results", () => {
         "followups: must be an array of { title, why }",
       ]),
     )
+  })
+})
+
+describe("policy input text", () => {
+  it("caps answers at 20000 characters", () => {
+    expect(validateAnswer("use memory")).toEqual({ ok: true, errors: [] })
+    expect(validateAnswer("  ").ok).toBe(false)
+    expect(validateAnswer("x".repeat(20_001)).ok).toBe(false)
+    expect(validateAnswer("x".repeat(20_000)).ok).toBe(true)
+  })
+
+  it("caps notes by words and characters", () => {
+    expect(validateNote("halfway there")).toEqual({ ok: true, errors: [] })
+    expect(validateNote("  ").ok).toBe(false)
+    expect(validateNote(words(501)).ok).toBe(false)
+    expect(validateNote("x".repeat(4001)).ok).toBe(false)
+    expect(validateNote("x".repeat(4000)).ok).toBe(true)
+  })
+
+  it("caps block reasons and evidence", () => {
+    expect(validateBlock({ reason: "API down", evidence: "artifacts/error.txt" })).toEqual({ ok: true, errors: [] })
+    expect(validateBlock({ reason: "" }).ok).toBe(false)
+    expect(validateBlock({ reason: "API down", evidence: "x".repeat(4001) }).ok).toBe(false)
+    expect(validateBlock({ reason: "API down", evidence: "x".repeat(4000) }).ok).toBe(true)
+    expect(validateBlock({ reason: "x".repeat(4001) }).ok).toBe(false)
+  })
+
+  it("caps retry notes at 2000 characters", () => {
+    expect(validateRetryNote(undefined)).toEqual({ ok: true, errors: [] })
+    expect(validateRetryNote("try again")).toEqual({ ok: true, errors: [] })
+    expect(validateRetryNote("").ok).toBe(false)
+    expect(validateRetryNote("x".repeat(2001)).ok).toBe(false)
+    expect(validateRetryNote("x".repeat(2000)).ok).toBe(true)
+  })
+})
+
+describe("policy config", () => {
+  it("strips the retired auto_retry_on_expiry field from old configs", () => {
+    const config = normalizeConfig({ auto_retry_on_expiry: 1 } as never) as unknown as Record<string, unknown>
+    expect(config.auto_retry_on_expiry).toBeUndefined()
+  })
+})
+
+describe("policy result touches", () => {
+  it("accepts changes inside a declared write glob", () => {
+    const task = taskWithTouches({ write: ["src/**"] })
+    const result = validateResult(task, validResult())
+    expect(result).toEqual({ ok: true, errors: [] })
+  })
+
+  it("rejects changes outside declared write touches with the path and allowed globs", () => {
+    const task = taskWithTouches({ write: ["src/**"] })
+    const result = validateResult(task, {
+      ...validResult(),
+      changes: [{ path: "docs/readme.md", op: "mod" }],
+    })
+    expect(result.ok).toBe(false)
+    expect(result.errors).toContain(
+      'changes[0].path: reported change "docs/readme.md" is outside declared write touches (allowed: src/**)',
+    )
+  })
+
+  it("rejects changes that are only covered by touches.read", () => {
+    const task = taskWithTouches({ read: ["src/**"], write: ["test/**"] })
+    const readOnly = validateResult(task, validResult())
+    expect(readOnly.ok).toBe(false)
+    expect(readOnly.errors.some((error) => /outside declared write touches/.test(error))).toBe(true)
+
+    const writable = validateResult(task, {
+      ...validResult(),
+      changes: [{ path: "test/policy.test.ts", op: "mod" }],
+    })
+    expect(writable).toEqual({ ok: true, errors: [] })
+  })
+
+  it("accepts changes across multiple write globs and ** patterns", () => {
+    const task = taskWithTouches({
+      read: ["src/**"],
+      write: ["src/**", "test/*.ts", "docs/**/*.md"],
+    })
+    const result = validateResult(task, {
+      ...validResult(),
+      changes: [
+        { path: "src/engine/policy.ts", op: "mod" },
+        { path: "test/policy.test.ts", op: "mod" },
+        { path: "docs/agentkaban/lead-prompt.md", op: "mod" },
+      ],
+    })
+    expect(result).toEqual({ ok: true, errors: [] })
+  })
+
+  it("rejects reported changes when write touches are empty", () => {
+    const task = taskWithTouches({ read: ["src/**"], write: [] })
+    const result = validateResult(task, validResult())
+    expect(result.ok).toBe(false)
+    expect(result.errors).toContain(
+      'changes[0].path: reported change "src/a.ts" is outside declared write touches (allowed: none)',
+    )
+  })
+
+  it("accepts a no-change result with empty write touches", () => {
+    const task = taskWithTouches({ read: ["src/**"], write: [] })
+    const result = validateResult(task, { ...validResult(), changes: [] })
+    expect(result).toEqual({ ok: true, errors: [] })
+  })
+
+  it("keeps artifacts as refs outside write touches", () => {
+    const task = taskWithTouches({ write: [] })
+    const result = validateResult(task, {
+      ...validResult(),
+      changes: [],
+      artifacts: ["artifacts/report.md", ".agentkaban/boards/ses_test/artifacts/T-1/verify-1.txt"],
+    })
+    expect(result).toEqual({ ok: true, errors: [] })
   })
 })
 
@@ -491,6 +698,15 @@ describe("policy amendments", () => {
 
     const blankDescription = validateAmend(task, { description: "  " }, board)
     expect(blankDescription.ok).toBe(false)
+  })
+
+  it("caps amended goals at 20000 characters", () => {
+    const board = makeBoard()
+    const task = addTask(board, draft("Task"))
+    const tooLong = validateAmend(task, { goal: "x".repeat(20_001) }, board)
+    expect(tooLong.ok).toBe(false)
+    expect(tooLong.errors.some((error) => /goal: is 20001 characters; cap is 20000/.test(error))).toBe(true)
+    expect(validateAmend(task, { goal: "x".repeat(20_000) }, board).ok).toBe(true)
   })
 
   it("validates amend cycles, paths, globs, and dependency existence", () => {

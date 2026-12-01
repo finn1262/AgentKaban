@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { describe, expect, it, vi } from "vitest"
-import { AgentKabanRpc } from "../src/rpc"
+import { AgentKabanRpc, type BoardSummaryView } from "../src/rpc"
 import { registerAgentKabanRpc } from "../src/plugin/rpc"
 import type { KabanManagerApi } from "../src/engine/manager-types"
 
@@ -17,7 +17,7 @@ function callContext() {
 }
 type CallContext = ReturnType<typeof callContext>
 
-const summary = {
+const summary: BoardSummaryView = {
   id: "ses_board",
   directory: "C:\\repo",
   project: "repo",
@@ -35,6 +35,8 @@ const summary = {
   eventCount: 12,
   // The real manager leaves optional keys undefined; the adapter must strip them.
   pausedReason: undefined,
+  readOnly: undefined,
+  ownerPid: undefined,
 }
 
 const task = {
@@ -167,6 +169,39 @@ describe("registerAgentKabanRpc", () => {
     expect(result.boards[0].id).toBe("ses_board")
   })
 
+  it("exposes optional readOnly and ownerPid fields on board summaries", async () => {
+    const { handlers, raw } = await registered()
+    const schema = AgentKabanRpc.methods.boards as unknown as {
+      output: {
+        properties: {
+          boards: { items: { properties: Record<string, unknown>; required: string[] } }
+        }
+      }
+    }
+    const item = schema.output.properties.boards.items
+
+    expect(item.properties.readOnly).toEqual({ type: "boolean" })
+    expect(item.properties.ownerPid).toEqual({ type: "number" })
+    expect(item.required).toEqual([
+      "id",
+      "directory",
+      "project",
+      "status",
+      "preset",
+      "counts",
+      "running",
+      "waitingLead",
+      "createdAt",
+      "updatedAt",
+    ])
+
+    raw.boards.mockResolvedValueOnce([{ ...summary, readOnly: true, ownerPid: 4242 }])
+    const result = (await handlers.boards({ directory: "C:\\repo" }, callContext())) as {
+      boards: Record<string, unknown>[]
+    }
+    expect(result.boards[0]).toMatchObject({ readOnly: true, ownerPid: 4242 })
+  })
+
   it("maps board and task reads", async () => {
     const { handlers, raw } = await registered()
     const context = callContext()
@@ -228,7 +263,7 @@ describe("registerAgentKabanRpc", () => {
     )
     await handlers.retry({ boardID: "ses_board", taskID: "T-1", note: "try again" }, context)
     await handlers.cancel({ boardID: "ses_board", taskID: "T-1", cascade: true }, context)
-    await handlers.halt({ boardID: "ses_board", keep_results: true }, context)
+    await handlers.halt({ boardID: "ses_board" }, context)
     await handlers.resume({ boardID: "ses_board" }, context)
     await handlers.setPreset(
       { boardID: "ses_board", preset: "strict", idempotency_key: "k2" },
@@ -239,7 +274,7 @@ describe("registerAgentKabanRpc", () => {
     expect(raw.rpcAnswer).toHaveBeenCalledWith("ses_board", "T-1", "yes", "k1")
     expect(raw.rpcRetry).toHaveBeenCalledWith("ses_board", "T-1", "try again", undefined)
     expect(raw.rpcCancel).toHaveBeenCalledWith("ses_board", "T-1", true, undefined)
-    expect(raw.rpcHalt).toHaveBeenCalledWith("ses_board", true)
+    expect(raw.rpcHalt).toHaveBeenCalledWith("ses_board")
     expect(raw.rpcResume).toHaveBeenCalledWith("ses_board")
     expect(raw.rpcSetPreset).toHaveBeenCalledWith("ses_board", "strict", "k2")
     expect(raw.summary).toHaveBeenCalledWith("C:\\repo")

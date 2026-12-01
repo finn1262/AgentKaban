@@ -215,7 +215,6 @@ export interface BoardConfig {
   default_autonomy: Autonomy
   review_default: ReviewGate
   share_findings: boolean
-  auto_retry_on_expiry: number
   model_tiers: Partial<Record<ModelTier, ModelRef>>
 }
 

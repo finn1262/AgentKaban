@@ -322,7 +322,7 @@ export function Graph(props: GraphProps) {
               {(node) => (
                 <g
                   ref={(element) => refs.set(node.id, element)}
-                  class={"akb-node akb-node--" + node.status}
+                  class={"akb-node akb-node--" + node.status + (node.task.agent === "lead" ? " akb-node--lead" : "")}
                   transform={"translate(" + node.x + " " + node.y + ")"}
                   role="button"
                   tabindex={focusID() === node.id ? 0 : -1}

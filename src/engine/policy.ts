@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path"
 import { enforceRisk } from "../core/config"
+import { globMatches } from "../core/glob"
 import { formatTaskID, normalizeTaskRef, resolveTaskRef } from "../core/ids"
 import { assertConfinedGlob, confinePath, isUrl, looksLikePath } from "../core/paths"
 import { isTerminal } from "../core/types"
@@ -53,6 +54,19 @@ const STEP_LIMIT = 120
 const PROGRESS_WORD_LIMIT = 80
 const DIGEST_WORD_LIMIT = 60
 const SUMMARY_WORD_LIMIT = 300
+const GOAL_LIMIT = 20_000
+const ANSWER_LIMIT = 20_000
+const NOTE_WORD_LIMIT = 500
+const NOTE_LIMIT = 4000
+const EVIDENCE_LIMIT = 4000
+const RETRY_NOTE_LIMIT = 2000
+const STRING_LIMIT = 4000
+const PATH_LIMIT = 1000
+const CHANGES_LIMIT = 500
+const ARTIFACTS_LIMIT = 500
+const VERIFICATION_LIMIT = 100
+const ASSUMPTIONS_LIMIT = 50
+const FOLLOWUPS_LIMIT = 50
 const DEFAULT_PRIORITY: Priority = 2
 const MODEL_TIERS: readonly ModelTier[] = ["fast", "standard", "deep"]
 const ISOLATIONS: readonly Isolation[] = ["shared", "worktree"]
@@ -474,6 +488,11 @@ export function validateDrafts(
 
     if (typeof draft.goal !== "string" || !draft.goal.trim()) {
       failAt("goal", "goal is required and must not be empty")
+    } else if (draft.goal.trim().length > GOAL_LIMIT) {
+      failAt(
+        "goal",
+        "goal is " + draft.goal.trim().length + " characters; cap is " + GOAL_LIMIT,
+      )
     }
 
     if (draft.context_refs !== undefined) {
@@ -730,11 +749,54 @@ function checkResultPath(fail: FieldFail, field: string, value: unknown): void {
     fail(field, "must be a non-empty project-relative path")
     return
   }
+  if (value.trim().length > PATH_LIMIT) {
+    fail(field, "is " + value.trim().length + " characters; cap is " + PATH_LIMIT)
+    return
+  }
   const problem = relativePathProblem(value.trim())
   if (problem) fail(field, problem)
 }
 
-/** Validate a worker result against the caps and path rules. */
+
+function checkTextLength(fail: FieldFail, field: string, value: unknown, limit: number): void {
+  if (typeof value === "string" && value.length > limit) {
+    fail(field, "is " + value.length + " characters; cap is " + limit)
+  }
+}
+
+function checkItemCount(fail: FieldFail, field: string, value: unknown[], limit: number): void {
+  if (value.length > limit) fail(field, "has " + value.length + " items; cap is " + limit)
+}
+
+/**
+ * Result changes are reported paths, not filesystem writes. Match them textually
+ * against the declared write globs; this is not a symlink sandbox.
+ */
+function checkReportedChange(
+  fail: FieldFail,
+  field: string,
+  task: Task,
+  value: unknown,
+): void {
+  if (typeof value !== "string" || !value.trim()) return
+  const path = value.trim()
+  if (relativePathProblem(path)) return
+  const allowed = Array.isArray(task.touches?.write)
+    ? task.touches.write.filter((glob): glob is string => typeof glob === "string" && Boolean(glob.trim()))
+    : []
+  if (allowed.length > 0 && allowed.some((glob) => globMatches(glob, path))) return
+  fail(
+    field,
+    "reported change \"" +
+      path +
+      "\" is outside declared write touches (allowed: " +
+      (allowed.length > 0 ? allowed.join(", ") : "none") +
+      ")",
+  )
+}
+
+/** Validate a worker result against the caps and path rules. Reported changes must match the task write globs. */
+
 export function validateResult(task: Task, result: Result): { ok: boolean; errors: string[] } {
   const errors: string[] = []
   const fail: FieldFail = (field, message) => errors.push(field + ": " + message)
@@ -751,6 +813,7 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
     if (words > DIGEST_WORD_LIMIT) {
       fail("digest", "is " + words + " words; cap is " + DIGEST_WORD_LIMIT)
     }
+    checkTextLength(fail, "digest", value.digest, STRING_LIMIT)
   }
 
   if (typeof value.summary !== "string" || !value.summary.trim()) {
@@ -760,11 +823,13 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
     if (words > SUMMARY_WORD_LIMIT) {
       fail("summary", "is " + words + " words; cap is " + SUMMARY_WORD_LIMIT)
     }
+    checkTextLength(fail, "summary", value.summary, STRING_LIMIT)
   }
 
   if (!Array.isArray(value.changes)) {
     fail("changes", "must be an array (use [] when nothing changed)")
   } else {
+    checkItemCount(fail, "changes", value.changes, CHANGES_LIMIT)
     value.changes.forEach((change, index) => {
       if (!change || typeof change !== "object" || Array.isArray(change)) {
         fail("changes[" + index + "]", "must be an object with path and op")
@@ -772,15 +837,20 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
       }
       const entry = change as { path?: unknown; op?: unknown }
       checkResultPath(fail, "changes[" + index + "].path", entry.path)
+      checkReportedChange(fail, "changes[" + index + "].path", task, entry.path)
       if (entry.op !== "add" && entry.op !== "mod" && entry.op !== "del") {
         fail("changes[" + index + "].op", "must be \"add\", \"mod\", or \"del\"")
       }
     })
   }
 
+  // Artifacts are opaque refs, often written by the engine or verifier under
+  // .agentkaban/. They are not task writes, so only project-root confinement
+  // applies; touches.write does not constrain them.
   if (!Array.isArray(value.artifacts)) {
     fail("artifacts", "must be an array of project-relative artifact refs")
   } else {
+    checkItemCount(fail, "artifacts", value.artifacts, ARTIFACTS_LIMIT)
     value.artifacts.forEach((artifact, index) => {
       checkResultPath(fail, "artifacts[" + index + "]", artifact)
     })
@@ -789,6 +859,7 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
   if (!Array.isArray(value.verification)) {
     fail("verification", "must be an array of { check, ok, output_ref? }")
   } else {
+    checkItemCount(fail, "verification", value.verification, VERIFICATION_LIMIT)
     value.verification.forEach((item, index) => {
       if (!item || typeof item !== "object" || Array.isArray(item)) {
         fail("verification[" + index + "]", "must be an object with check and ok")
@@ -797,6 +868,8 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
       const entry = item as { check?: unknown; ok?: unknown; output_ref?: unknown }
       if (typeof entry.check !== "string" || !entry.check.trim()) {
         fail("verification[" + index + "].check", "must be a non-empty string")
+      } else {
+        checkTextLength(fail, "verification[" + index + "].check", entry.check, STRING_LIMIT)
       }
       if (typeof entry.ok !== "boolean") {
         fail("verification[" + index + "].ok", "must be a boolean (true or false)")
@@ -810,9 +883,12 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
   if (!Array.isArray(value.assumptions)) {
     fail("assumptions", "must be an array (use [] when nothing was assumed)")
   } else {
+    checkItemCount(fail, "assumptions", value.assumptions, ASSUMPTIONS_LIMIT)
     value.assumptions.forEach((assumption, index) => {
       if (typeof assumption !== "string" || !assumption.trim()) {
         fail("assumptions[" + index + "]", "must be a non-empty string")
+      } else {
+        checkTextLength(fail, "assumptions[" + index + "]", assumption, STRING_LIMIT)
       }
     })
   }
@@ -820,6 +896,7 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
   if (!Array.isArray(value.followups)) {
     fail("followups", "must be an array of { title, why }")
   } else {
+    checkItemCount(fail, "followups", value.followups, FOLLOWUPS_LIMIT)
     value.followups.forEach((followup, index) => {
       if (!followup || typeof followup !== "object" || Array.isArray(followup)) {
         fail("followups[" + index + "]", "must be an object with title and why")
@@ -828,9 +905,13 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
       const entry = followup as { title?: unknown; why?: unknown }
       if (typeof entry.title !== "string" || !entry.title.trim()) {
         fail("followups[" + index + "].title", "must be a non-empty string")
+      } else {
+        checkTextLength(fail, "followups[" + index + "].title", entry.title, STRING_LIMIT)
       }
       if (typeof entry.why !== "string" || !entry.why.trim()) {
         fail("followups[" + index + "].why", "must be a non-empty string")
+      } else {
+        checkTextLength(fail, "followups[" + index + "].why", entry.why, STRING_LIMIT)
       }
     })
   }
@@ -876,6 +957,69 @@ export function validateProgress(input: {
     }
   }
 
+  return { ok: errors.length === 0, errors }
+}
+
+/** Validate the free-text answer sent with kaban_answer. */
+export function validateAnswer(answer: unknown): { ok: boolean; errors: string[] } {
+  const errors: string[] = []
+  if (typeof answer !== "string" || !answer.trim()) {
+    errors.push("answer: is required and must not be empty")
+  } else if (answer.length > ANSWER_LIMIT) {
+    errors.push("answer: is " + answer.length + " characters; cap is " + ANSWER_LIMIT)
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+/** Validate a kaban_note update, including the word and character caps. */
+export function validateNote(text: unknown): { ok: boolean; errors: string[] } {
+  const errors: string[] = []
+  if (typeof text !== "string" || !text.trim()) {
+    errors.push("text: is required and must not be empty")
+  } else {
+    const words = wordCount(text)
+    if (words > NOTE_WORD_LIMIT) {
+      errors.push("text: is " + words + " words; cap is " + NOTE_WORD_LIMIT)
+    }
+    if (text.length > NOTE_LIMIT) {
+      errors.push("text: is " + text.length + " characters; cap is " + NOTE_LIMIT)
+    }
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+/** Validate a kaban_block report. */
+export function validateBlock(input: {
+  reason?: unknown
+  evidence?: unknown
+}): { ok: boolean; errors: string[] } {
+  const errors: string[] = []
+  const fail: FieldFail = (field, message) => errors.push(field + ": " + message)
+  if (typeof input.reason !== "string" || !input.reason.trim()) {
+    fail("reason", "is required and must not be empty")
+  } else {
+    checkTextLength(fail, "reason", input.reason, STRING_LIMIT)
+  }
+  if (input.evidence !== undefined) {
+    if (typeof input.evidence !== "string" || !input.evidence.trim()) {
+      fail("evidence", "must be a non-empty string when provided")
+    } else {
+      checkTextLength(fail, "evidence", input.evidence, EVIDENCE_LIMIT)
+    }
+  }
+  return { ok: errors.length === 0, errors }
+}
+
+/** Validate the optional retry feedback before it is queued for the next worker. */
+export function validateRetryNote(note: unknown): { ok: boolean; errors: string[] } {
+  const errors: string[] = []
+  if (note !== undefined) {
+    if (typeof note !== "string" || !note.trim()) {
+      errors.push("note: must be a non-empty string when provided")
+    } else if (note.length > RETRY_NOTE_LIMIT) {
+      errors.push("note: is " + note.length + " characters; cap is " + RETRY_NOTE_LIMIT)
+    }
+  }
   return { ok: errors.length === 0, errors }
 }
 
@@ -939,6 +1083,8 @@ export function validateAmend(
   if (has("goal")) {
     if (typeof patch.goal !== "string" || !patch.goal.trim()) {
       fail("goal", "is required and must not be empty")
+    } else if (patch.goal.trim().length > GOAL_LIMIT) {
+      fail("goal", "is " + patch.goal.trim().length + " characters; cap is " + GOAL_LIMIT)
     }
   }
 
