@@ -3,6 +3,7 @@ import { join } from "node:path"
 import { isTerminal, type Board, type BoardStatus, type Check, type ModelRef, type Preset, type Status, type Task } from "../core/types"
 import { describeEvent, type KabanEvent } from "../core/events"
 import { normalizeConfig, presetPatch } from "../core/config"
+import { withConfig } from "../core/reducer"
 import { normalizeTaskRef, resolveTaskRef } from "../core/ids"
 import { confinePath } from "../core/paths"
 import { BoardStore, readBoardLockOwner, type EventInput } from "../store/board-store"
@@ -1083,15 +1084,14 @@ export class KabanManager implements KabanManagerApi {
         Object.assign(patch, { preset: input.preset }, presetPatch(input.preset))
       }
       if (typeof input.share_findings === "boolean") patch.share_findings = input.share_findings
-      if (Object.keys(patch).length) {
-        await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch } })
-        board = runtime.store.state
-      }
+      // Validate against the proposed config first. Emitting board.config before the
+      // batch is accepted would let a rejected delegation change the board policy.
+      const proposed = Object.keys(patch).length ? withConfig(board, patch as never) : board
       const resolved = await this.resolveAgentDrafts(board.directory, input.tasks as DraftTask[])
       if (resolved.errors.length) {
         throw new Error("delegation rejected:\n" + resolved.errors.slice(0, 12).map((error) => "  " + error).join("\n"))
       }
-      const validated = validateDrafts(board, resolved.tasks, this.now())
+      const validated = validateDrafts(proposed, resolved.tasks, this.now())
       if (!validated.ok || !validated.tasks) {
         const lines = validated.errors
           .slice(0, 12)
@@ -1100,11 +1100,11 @@ export class KabanManager implements KabanManagerApi {
       }
       // The whole batch must fit: validateDrafts may not change the count, but using the
       // created tasks keeps the check tied to what is actually about to be written.
-      const rate = creationAllowed(board, this.now(), validated.tasks.length)
+      const rate = creationAllowed(proposed, this.now(), validated.tasks.length)
       if (!rate.ok) {
         const remaining = rate.remaining ?? 0
         const requested = rate.requested ?? validated.tasks.length
-        const limit = rate.limit ?? board.config.max_tasks_per_hour
+        const limit = rate.limit ?? proposed.config.max_tasks_per_hour
         throw new Error(
           "creation rate limit reached: " +
             requested +
@@ -1116,6 +1116,10 @@ export class KabanManager implements KabanManagerApi {
             limit +
             " remain in this hour; try again after the window resets",
         )
+      }
+      if (Object.keys(patch).length) {
+        await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch } })
+        board = runtime.store.state
       }
       const created: DelegateTaskResult[] = []
       for (const task of validated.tasks) {

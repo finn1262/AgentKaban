@@ -172,9 +172,10 @@ export function App(props: AppProps) {
     const token = ++boardToken
     if (initial) setLoading(true)
     try {
+      const cursor = initial ? 1 : (nextCursor() ?? 1)
       const [next, page] = await Promise.all([
         api.board({ boardID: id }),
-        api.events({ boardID: id, limit: 100 }).catch(() => undefined),
+        api.events({ boardID: id, cursor, limit: 100 }).catch(() => undefined),
       ])
       if (token !== boardToken) return false
       setDetail(next)
@@ -184,12 +185,14 @@ export function App(props: AppProps) {
       retryAttempt = 0
       if (initial) {
         setEvents(mergeEvents(page && page.events.length > 0 ? page.events : next.events))
-        setNextCursor(page?.next)
       } else {
-        // A light first page plus the board-view tail keeps the live region current without
-        // resetting the paging cursor or re-querying every host directory.
+        // Continue from the stored cursor, or restart at 1 when the first page had no next.
+        // Updating the cursor keeps the middle range reachable through Load older.
         setEvents((previous) => mergeEvents(page?.events, next.events, previous))
       }
+      // Always advance the cursor: an incremental reload must not hide the range between
+      // the initial page and the board-view tail.
+      if (page) setNextCursor(page.next)
       return true
     } catch (cause) {
       if (token === boardToken) {

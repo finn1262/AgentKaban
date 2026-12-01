@@ -272,4 +272,11 @@ describe("gui app change handling", () => {
     expect(hasMore).toContain("nextCursor() !== undefined")
     expect(hasMore).not.toContain("MAX_EVENTS")
   })
+
+  it("advances the history cursor on incremental board reloads", () => {
+    const load = between("const loadBoard = async", "const loadAll = async")
+    expect(load).toContain("const cursor = initial ? 1 : (nextCursor() ?? 1)")
+    expect(load).toContain("api.events({ boardID: id, cursor, limit: 100 })")
+    expect(load).toContain("if (page) setNextCursor(page.next)")
+  })
 })

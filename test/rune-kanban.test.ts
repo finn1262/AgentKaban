@@ -63,9 +63,10 @@ describe("AgentKaban all-sessions kanban", () => {
     expect(kanban).toMatch(/statuses = \{ failed = true, cancelled = true \}/)
   })
 
-  it("uses fixed 312pt lanes with a horizontal scroller on wide panels", () => {
+  it("uses fixed 300pt lanes with a 312pt minimum on wide panels", () => {
     expect(kanban).toMatch(/WIDE_MIN_WIDTH = 760/)
-    expect(kanban).toMatch(/LANE_WIDTH = 312/)
+    expect(kanban).toMatch(/LANE_WIDTH = 300/)
+    expect(kanban).toMatch(/LANE_MIN_WIDTH = 312/)
     expect(kanban).toMatch(/wide = props\.placement ~= "mobile" and width >= WIDE_MIN_WIDTH/)
 
     expect(kanban).toMatch(/key = "kanban-lanes"[\s\S]{0,220}?grow = 1[\s\S]{0,80}?minH = 0[\s\S]{0,200}?scrollX = true[\s\S]{0,80}?wrap = false/)
@@ -110,7 +111,7 @@ describe("AgentKaban all-sessions kanban", () => {
     expect(kanban).toContain('"attempt "')
     expect(kanban).toContain("task.waiting_reason")
     expect(kanban).toContain("clampPercent(progress.percent)")
-    expect(kanban).toContain("progressBar(percent, 3, accent)")
+    expect(kanban).toContain("progressBar(percent, 3)")
     expect(kanban).toContain('"after " .. joined')
     expect(kanban).toContain('"updated " .. relativeTime(updated)')
 
@@ -127,6 +128,8 @@ describe("AgentKaban all-sessions kanban", () => {
     expect(kanban).toMatch(/local cb = tonumber\(b\.task\.created_at\) or 0/)
     expect(kanban).toMatch(/if ca ~= cb then return ca < cb end/)
     expect(kanban).toMatch(/HISTORY_LIMIT = 40/)
+    expect(kanban).toContain("local first = count - HISTORY_LIMIT + 1")
+    expect(kanban).toContain("for index = first, count do")
     expect(kanban).toContain('"+" .. tostring(more) .. " more in session boards"')
     expect(occurrences(kanban, "history = true")).toBe(2)
   })

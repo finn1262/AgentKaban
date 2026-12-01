@@ -738,6 +738,26 @@ describe("KabanManager", () => {
     await manager.dispose()
 
   })
+  it("does not apply a delegate preset when the batch is rejected", async () => {
+    const { manager } = await setup()
+    await expect(
+      manager.delegate(LEAD, {
+        preset: "autonomous",
+        tasks: [{ title: "", goal: "g", review: "none" }],
+      }),
+    ).rejects.toThrow(/title/)
+
+    const view = await manager.boardView(LEAD)
+    expect(view.board.preset).toBe("balanced")
+    expect(view.config).toMatchObject({
+      preset: "balanced",
+      max_concurrent: 4,
+      max_tasks_per_hour: 60,
+      attempt_cap: 3,
+    })
+    await manager.dispose()
+  })
+
   it("removes the task worktree on done and never removes it twice on dispose", async () => {
     const worktrees = new FakeWorktrees()
     const { manager, sessions } = await setup({ worktrees })

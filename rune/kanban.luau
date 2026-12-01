@@ -688,8 +688,9 @@ local function laneNode(lane: any, entries: { any }, env: any, v: View, wide: bo
     local more = 0
     if lane.history and count > HISTORY_LIMIT then
         shown = {}
-        for index = 1, HISTORY_LIMIT do
-            shown[index] = entries[index]
+        local first = count - HISTORY_LIMIT + 1
+        for index = first, count do
+            table.insert(shown, entries[index])
         end
         more = count - HISTORY_LIMIT
     end
