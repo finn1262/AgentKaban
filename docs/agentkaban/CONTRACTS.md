@@ -392,6 +392,13 @@ rpcAnswer, rpcRetry, rpcCancel, rpcHalt, rpcResume, rpcSetPreset, summary,
 sessionIdle, leadIdle, compactionDigest, onChanged`.
 No other module should implement orchestration.
 
+- Worktree lifecycle: `done` and `cancelled` remove the task checkout after the
+  transition. `failed` and `waiting_lead` keep it for a retry; a retry reuses the
+  live checkout or creates a fresh one when it is gone. Archive/`leadGone` and
+  `dispose` interrupt live workers and remove every checkout for the board. The tick
+  sweep retries failed removals after a short backoff and drops terminal checkouts
+  older than 24h. Removal failures are board notes; they never fail a transition.
+
 ### Plugin entry
 
 `src/plugin/index.ts`:
