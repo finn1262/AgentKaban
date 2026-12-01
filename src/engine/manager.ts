@@ -8,6 +8,7 @@ import { confinePath } from "../core/paths"
 import { BoardStore, type EventInput } from "../store/board-store"
 import { compileBrief } from "./brief"
 import { creationAllowed, dispatchAllowed, estimateTaskTokens } from "./budget"
+import { IdempotencyCache } from "./idempotency"
 import { createLease, expired, needsNudge, renewLease } from "./leases"
 import { LockTable } from "./locks"
 import { Notifier } from "./notifier"
@@ -79,6 +80,8 @@ export interface KabanManagerOptions {
   worktrees?: WorktreeHost
   verifier?: VerifierRunner
   clock?: Clock
+  /** Maximum completed idempotent call results to keep. Defaults to 500. */
+  idempotencyLimit?: number
   /** Resolve the lead session's project directory. Never guessed inside the manager. */
   resolveDirectory?(sessionID: string): Promise<string | undefined> | string | undefined
   onChanged?(boardID: string, kind: string): void
@@ -228,7 +231,7 @@ export class KabanManager implements KabanManagerApi {
   private readonly runtimes = new Map<string, Runtime>()
   private readonly opening = new Map<string, Promise<Runtime>>()
   private readonly bindings = new Map<string, Binding>()
-  private readonly idempotency = new Map<string, unknown>()
+  private readonly idempotency: IdempotencyCache
   private readonly inflight = new Map<string, Promise<unknown>>()
   private readonly listeners = new Set<(boardID: string, kind: string) => void>()
   private readonly waiters = new Map<string, Set<() => void>>()
@@ -248,6 +251,7 @@ export class KabanManager implements KabanManagerApi {
     this.worktrees = options.worktrees
     this.verifier = options.verifier ?? { run: async () => ({ code: 1, output: "no verifier configured", timedOut: false }) }
     this.clock = options.clock ?? { now: () => Date.now() }
+    this.idempotency = new IdempotencyCache(options.idempotencyLimit)
     this.notifier = new Notifier({
       now: () => this.now(),
       debounce_ms: 2_000,
@@ -330,6 +334,10 @@ export class KabanManager implements KabanManagerApi {
 
   private async emit(runtime: Runtime, input: EventInput): Promise<KabanEvent> {
     const event = await runtime.store.append(input)
+    if (event.type === "board.status" && event.data.status === "archived") {
+      // An archived board is finished: replay state must not outlive it.
+      this.clearIdempotency(runtime.store.boardID)
+    }
     this.signal(runtime.store.boardID, event.type)
     return event
   }
@@ -389,6 +397,20 @@ export class KabanManager implements KabanManagerApi {
     return task
   }
 
+  /** Drop replay entries for one board, or the whole cache when no board is given. */
+  private clearIdempotency(boardID?: string): void {
+    if (boardID === undefined) {
+      this.idempotency.clear()
+      this.inflight.clear()
+      return
+    }
+    this.idempotency.clearBoard(boardID)
+    const prefix = boardID + "\u0000"
+    for (const key of this.inflight.keys()) {
+      if (key.startsWith(prefix)) this.inflight.delete(key)
+    }
+  }
+
   private async idempotent<T>(boardID: string, key: string | undefined, run: () => Promise<T>): Promise<T> {
     if (!key) return run()
     const cacheKey = boardID + "\u0000" + key
@@ -397,7 +419,10 @@ export class KabanManager implements KabanManagerApi {
     if (pending) return pending as Promise<T>
     const promise = run()
       .then((value) => {
-        this.idempotency.set(cacheKey, value)
+        // A result that lands after archive/dispose must not repopulate the cache.
+        if (!this.disposed && this.runtimes.get(boardID)?.store.state.status !== "archived") {
+          this.idempotency.set(cacheKey, boardID, value)
+        }
         return value
       })
       .finally(() => {
@@ -610,6 +635,7 @@ export class KabanManager implements KabanManagerApi {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.clearIdempotency()
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
     this.notifier.dispose()
@@ -1754,6 +1780,7 @@ export class KabanManager implements KabanManagerApi {
   async leadGone(sessionID: string): Promise<void> {
     const runtime = this.runtimes.get(sessionID)
     if (!runtime) return
+    this.clearIdempotency(runtime.store.boardID)
     const board = runtime.store.state
     if (board.status !== "archived") {
       await this.emit(runtime, {
