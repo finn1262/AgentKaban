@@ -28,6 +28,7 @@ return plugin.defineWindow(function(ctx)
         boards = {} :: { any },
         mode = "session" :: string,
         boardID = nil :: string?,
+        specificBoardID = nil :: string?,
         detail = nil :: any,
         allDetails = {} :: { any },
         allFailures = 0 :: number,
@@ -65,7 +66,7 @@ return plugin.defineWindow(function(ctx)
     end
 
     local function chooseSpecificBoard(list: { any }, sessionID: string?): string?
-        local current = findBoard(list, state.boardID)
+        local current = findBoard(list, state.specificBoardID) or findBoard(list, state.boardID)
         if current then return current.id end
         local sessionBoard = findBoard(list, sessionID)
         if sessionBoard then return sessionBoard.id end
@@ -169,6 +170,7 @@ return plugin.defineWindow(function(ctx)
                         id = chooseSessionBoard(list, sessionID)
                     else
                         id = chooseSpecificBoard(list, sessionID)
+                        state.specificBoardID = id
                     end
                     state.boardID = id
 
@@ -210,6 +212,7 @@ return plugin.defineWindow(function(ctx)
             state.sessionID = props.sessionId
             state.mode = "session"
             state.boardID = nil
+            state.specificBoardID = nil
             state.detail = nil
             state.allDetails = {}
             state.allFailures = 0
@@ -249,6 +252,7 @@ return plugin.defineWindow(function(ctx)
     local function openBoard(boardID: string)
         state.mode = "specific"
         state.boardID = boardID
+        state.specificBoardID = boardID
         state.selectedTask = nil
         resetView()
         refresh(true)
@@ -258,6 +262,7 @@ return plugin.defineWindow(function(ctx)
     local function openTask(boardID: string, taskID: string)
         state.mode = "specific"
         state.boardID = boardID
+        state.specificBoardID = boardID
         state.selectedTask = taskID
         resetView()
         refresh(true)
@@ -431,6 +436,7 @@ return plugin.defineWindow(function(ctx)
             if state.mode == "specific" and state.boardID == id then return end
             state.mode = "specific"
             state.boardID = id
+            state.specificBoardID = id
             state.selectedTask = nil
             resetView()
             refresh(true)
