@@ -132,7 +132,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return
       }
       try {
-        await api.halt({ boardID, keep_results: true })
+        await api.halt({ boardID })
         ctx.toast.show({ variant: "success", title: ctx.t("toast.halted") })
         await refreshSummary()
       } catch (cause) {

@@ -165,7 +165,7 @@ export const AgentKabanRpc = Rpc.define({
       object({ boardID: string, taskID: string, cascade: boolean, idempotency_key: string }, ["boardID", "taskID"]),
       okSchema,
     ),
-    halt: method(object({ boardID: string, keep_results: boolean }, ["boardID"]), okSchema),
+    halt: method(object({ boardID: string }, ["boardID"]), okSchema),
     resume: method(object({ boardID: string }, ["boardID"]), okSchema),
     setPreset: method(
       object({ boardID: string, preset: { type: "string", enum: ["strict", "balanced", "autonomous"] } }, ["boardID", "preset"]),
@@ -245,7 +245,7 @@ export type AgentKabanRpcClient = {
   answer(input: { boardID: string; taskID: string; answer: string; idempotency_key?: string }): Promise<{ ok: boolean; task: Task }>
   retry(input: { boardID: string; taskID: string; note?: string; idempotency_key?: string }): Promise<{ ok: boolean }>
   cancel(input: { boardID: string; taskID: string; cascade?: boolean; idempotency_key?: string }): Promise<{ ok: boolean }>
-  halt(input: { boardID: string; keep_results?: boolean }): Promise<{ ok: boolean }>
+  halt(input: { boardID: string }): Promise<{ ok: boolean }>
   resume(input: { boardID: string }): Promise<{ ok: boolean }>
   setPreset(input: { boardID: string; preset: Preset }): Promise<{ ok: boolean }>
   summary(input: { directory?: string }): Promise<{ boards: number; running: number; waitingLead: number; done: number; failed: number }>

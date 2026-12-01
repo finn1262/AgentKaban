@@ -182,7 +182,7 @@ The lead never sends its own transcript. The engine compiles a stable brief from
 | `kaban_message` | Deliver a short message to a running worker. |
 | `kaban_retry` | Requeue a `waiting_lead`, `failed`, or `cancelled` task, optionally with changes or a different continuation session. |
 | `kaban_cancel` | Cancel a task, optionally cascading to its dependents. |
-| `kaban_halt` | Pause the board and stop new dispatch. In-flight work is interrupted or allowed to settle according to the call. |
+| `kaban_halt` | Pause the board and stop new dispatch. Running workers are not interrupted and their results are kept. |
 
 ### Worker tools
 

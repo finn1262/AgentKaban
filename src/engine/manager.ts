@@ -11,7 +11,17 @@ import { creationAllowed, dispatchAllowed, estimateTaskTokens } from "./budget"
 import { createLease, expired, needsNudge, renewLease } from "./leases"
 import { LockTable } from "./locks"
 import { Notifier } from "./notifier"
-import { validateAmend, validateDrafts, validateProgress, validateResult, type DraftTask } from "./policy"
+import {
+  validateAmend,
+  validateAnswer,
+  validateBlock,
+  validateDrafts,
+  validateNote,
+  validateProgress,
+  validateResult,
+  validateRetryNote,
+  type DraftTask,
+} from "./policy"
 import { criticalPath, selectRunnable, unblockTasks } from "./scheduler"
 import { formatVerification, verifyTask } from "./verifier"
 import type {
@@ -994,9 +1004,9 @@ export class KabanManager implements KabanManagerApi {
       .filter((task): task is Task => !!task)
       .map((task) => {
         const item: AwaitItem = { id: task.id, title: task.title, status: task.status, agent: task.agent }
-        if (task.result?.digest) item.digest = task.result.digest
+        if (input.include !== "status" && task.result?.digest) item.digest = task.result.digest
         const progress = progressLine(task)
-        if (progress) item.progress = progress
+        if (input.include !== "digests" && progress) item.progress = progress
         if (task.waiting_reason) item.waiting_reason = task.waiting_reason
         return item
       })
@@ -1058,11 +1068,22 @@ export class KabanManager implements KabanManagerApi {
       if (task.description) row.description = task.description
       const progress = progressLine(task)
       if (progress) row.progress = progress
+      if (input.verbose) {
+        if (task.lease) {
+          row.lease = {
+            session: task.lease.session,
+            expires_at: task.lease.expires_at,
+            nudges: task.lease.nudges,
+          }
+        }
+        row.budget = { ...task.budget }
+        if (task.verification) row.verification = task.verification
+      }
       return row
     })
     const counts = countsOf(board)
-    const lines = rows.map(
-      (row) =>
+    const lines = rows.map((row) => {
+      let line =
         row.id +
         " P" +
         row.priority +
@@ -1072,8 +1093,21 @@ export class KabanManager implements KabanManagerApi {
         row.agent +
         " " +
         row.title +
-        (row.detail ? " - " + row.detail : ""),
-    )
+        (row.detail ? " - " + row.detail : "")
+      if (row.lease) line += " [lease " + row.lease.session + " until " + row.lease.expires_at + "]"
+      if (row.verification) {
+        line +=
+          " [verify " +
+          (row.verification.passed ? "pass" : "fail") +
+          " " +
+          row.verification.checks.filter((entry) => entry.ok).length +
+          "/" +
+          row.verification.checks.length +
+          "]"
+      }
+      if (row.budget && Object.keys(row.budget).length) line += " [budget " + JSON.stringify(row.budget) + "]"
+      return line
+    })
     const next = start + slice.length < filtered.length ? start + slice.length : undefined
     const body = [
       "board " + board.id + " " + board.status + " preset=" + board.preset,
@@ -1166,6 +1200,8 @@ export class KabanManager implements KabanManagerApi {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
       if (task.status !== "waiting_lead") throw new Error(task.id + " is " + task.status + "; only a waiting_lead task can be answered")
+      const answerCheck = validateAnswer(input.answer)
+      if (!answerCheck.ok) throw new Error("answer rejected:\n" + answerCheck.errors.join("\n"))
       const patch: Partial<Omit<Task, "id" | "status">> = {}
       if (input.amend) {
         const check = validateAmend(task, input.amend as Record<string, unknown>, board)
@@ -1247,6 +1283,8 @@ export class KabanManager implements KabanManagerApi {
       if (!["waiting_lead", "failed", "cancelled"].includes(task.status)) {
         throw new Error(task.id + " is " + task.status + "; only waiting_lead, failed or cancelled tasks can be retried")
       }
+      const noteCheck = validateRetryNote(input.note)
+      if (!noteCheck.ok) throw new Error("retry rejected:\n" + noteCheck.errors.join("\n"))
       if (task.attempt >= board.config.attempt_cap) {
         throw new Error(task.id + " reached attempt cap " + board.config.attempt_cap + "; amend it or delegate a new task")
       }
@@ -1344,17 +1382,19 @@ export class KabanManager implements KabanManagerApi {
 
   async note(sessionID: string, input: NoteInput): Promise<ActionResult> {
     const { runtime, task } = this.requireWorker(sessionID)
-    const words = input.text.trim() ? input.text.trim().split(/\s+/).length : 0
-    if (words > 500) throw new Error("note is " + words + " words; cap is 500")
-    await this.appendNote(runtime, task, input.text, input.finding ? "finding" : "note", "worker")
-    const lease = task.lease ? renewLease(task.lease, this.now(), runtime.store.state.config.lease_ms) : undefined
-    if (lease) await this.emit(runtime, { type: "task.patch", actor: "worker", task: task.id, data: { patch: { lease } } })
-    if (input.finding && runtime.store.state.config.share_findings) {
-      runtime.findings.unshift(task.id + ": " + clean(input.text))
-      runtime.findings.splice(5)
-      this.notify(runtime.store.boardID, "finding " + task.id + ": " + clean(input.text), "deferred")
-    }
-    return { ok: true, task: runtime.store.state.tasks[task.id], text: this.decorate(runtime.store.boardID, "noted " + task.id) }
+    return this.idempotent(runtime.store.boardID, input.idempotency_key, async () => {
+      const check = validateNote(input.text)
+      if (!check.ok) throw new Error("note rejected:\n" + check.errors.join("\n"))
+      await this.appendNote(runtime, task, input.text, input.finding ? "finding" : "note", "worker")
+      const lease = task.lease ? renewLease(task.lease, this.now(), runtime.store.state.config.lease_ms) : undefined
+      if (lease) await this.emit(runtime, { type: "task.patch", actor: "worker", task: task.id, data: { patch: { lease } } })
+      if (input.finding && runtime.store.state.config.share_findings) {
+        runtime.findings.unshift(task.id + ": " + clean(input.text))
+        runtime.findings.splice(5)
+        this.notify(runtime.store.boardID, "finding " + task.id + ": " + clean(input.text), "deferred")
+      }
+      return { ok: true, task: runtime.store.state.tasks[task.id], text: this.decorate(runtime.store.boardID, "noted " + task.id) }
+    })
   }
 
   async progress(sessionID: string, input: ProgressInput): Promise<ActionResult> {
@@ -1563,6 +1603,8 @@ export class KabanManager implements KabanManagerApi {
   async block(sessionID: string, input: BlockInput): Promise<ActionResult> {
     const { runtime, task } = this.requireWorker(sessionID)
     return this.idempotent(runtime.store.boardID, input.idempotency_key, async () => {
+      const check = validateBlock({ reason: input.reason, evidence: input.evidence })
+      if (!check.ok) throw new Error("block rejected:\n" + check.errors.join("\n"))
       await this.appendNote(runtime, task, "blocked: " + input.reason + (input.evidence ? " | evidence: " + input.evidence : ""), "error")
       await this.appendStatus(runtime, task, "waiting_lead", "worker", "blocked", {
         question: { text: input.reason + (input.evidence ? " (" + input.evidence + ")" : "") },
@@ -1640,11 +1682,8 @@ export class KabanManager implements KabanManagerApi {
     return { ok: result.ok }
   }
 
-  async rpcHalt(boardID: string, keep_results?: boolean): Promise<{ ok: boolean }> {
-    const result = await this.halt(boardID, {
-      keep_results: keep_results ?? true,
-      reason: "halted from AgentKaban UI",
-    })
+  async rpcHalt(boardID: string): Promise<{ ok: boolean }> {
+    const result = await this.halt(boardID, { reason: "halted from AgentKaban UI" })
     return { ok: result.ok }
   }
 

@@ -357,7 +357,11 @@ export interface AgentCatalog {
 
 Tool rules:
 - Identity from `context.sessionID`; reject mismatches with a structured error string.
-- Every mutating call accepts `idempotency_key`.
+- Every mutating call accepts `idempotency_key`, including `kaban_note`; a replay is a no-op.
+- Input and result caps are enforced by both JSON Schema and policy: `goal` and `answer` <= 20k chars;
+  `note` <= 500 words and 4k chars; `retry.note` <= 2k; `block.evidence` <= 4k; result strings <= 4k;
+  result paths <= 1k; result arrays are capped at 500 changes/artifacts, 100 verification entries, and
+  50 assumptions/followups.
 - Responses are compact, token-capped, and end with a `more` cursor when truncated.
 - Return `{ content }`. Do not throw for validation errors the model can fix; return
   `isError: true` content with a clear next step where the host supports it.

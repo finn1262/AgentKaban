@@ -350,6 +350,60 @@ describe("KabanManager", () => {
     expect(replaced?.step).toBeUndefined()
   })
 
+  it("caches kaban_note replays and caps note text", async () => {
+    const { manager, sessions } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "Note", goal: "Work", review: "none" }] })
+    await waitFor(() => sessions.prompts.length === 1)
+    const worker = sessions.created[0].id
+
+    await expect(manager.note(worker, { text: "x".repeat(4001) })).rejects.toThrow(/text/)
+
+    const first = await manager.note(worker, { text: "halfway there", idempotency_key: "note-1" })
+    expect(first.ok).toBe(true)
+    const countNotes = async (): Promise<number> =>
+      (await manager.taskView(LEAD, "T-1")).events.filter((event) => event.type === "task.note").length
+    const before = await countNotes()
+
+    const replay = await manager.note(worker, { text: "halfway there", idempotency_key: "note-1" })
+    expect(replay.ok).toBe(true)
+    expect(await countNotes()).toBe(before)
+  })
+
+  it("implements status.verbose and await.include", async () => {
+    const { manager, sessions } = await setup()
+    await manager.delegate(LEAD, {
+      tasks: [
+        { title: "Verified", goal: "Do A", review: "verify" },
+        { title: "Live", goal: "Do B", review: "none" },
+      ],
+    })
+    await waitFor(() => sessions.prompts.length === 2)
+    const [verifiedWorker, liveWorker] = sessions.created.map((session) => session.id)
+    await manager.progress(liveWorker, { summary: "working live", percent: 25 })
+    const done = await manager.done(verifiedWorker, { result: result("verified digest") })
+    expect(done.ok).toBe(true)
+
+    const plain = await manager.status(LEAD, {})
+    expect(plain.rows.every((row) => row.lease === undefined && row.budget === undefined && row.verification === undefined)).toBe(true)
+
+    const verbose = await manager.status(LEAD, { verbose: true })
+    const verified = verbose.rows.find((row) => row.id === "T-1")
+    const live = verbose.rows.find((row) => row.id === "T-2")
+    expect(verified?.verification?.passed).toBe(true)
+    expect(verified?.budget).toBeDefined()
+    expect(live?.lease?.session).toBe(liveWorker)
+    expect(live?.progress).toContain("working live")
+    expect(verbose.text).toContain("[lease " + liveWorker)
+
+    const digests = await manager.await(LEAD, { wait_for: "all", tasks: ["T-1"], timeout_s: 1, include: "digests" })
+    expect(digests.items[0].digest).toBe("verified digest")
+    expect(digests.items[0].progress).toBeUndefined()
+
+    const statusOnly = await manager.await(LEAD, { wait_for: "all", tasks: ["T-2"], timeout_s: 1, include: "status" })
+    expect(statusOnly.items[0].digest).toBeUndefined()
+    expect(statusOnly.items[0].progress).toContain("working live")
+  })
+
   it("round-trips task description and progress across a restart", async () => {
     const clock = new FakeClock()
     const first = await setup({ clock })

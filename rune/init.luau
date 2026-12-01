@@ -210,7 +210,7 @@ return plugin.defineWindow(function(ctx)
         local board = selectedBoard()
         if not board then return end
         act("halt", function()
-            api.action(Server, "halt", { boardID = board.id, keep_results = true })
+            api.action(Server, "halt", { boardID = board.id })
         end)
     end
 

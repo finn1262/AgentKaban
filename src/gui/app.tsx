@@ -392,7 +392,7 @@ export function App(props: AppProps) {
   const halt = () => {
     const id = boardID()
     if (!id) return
-    void runBoardAction("halt", () => api.halt({ boardID: id, keep_results: true }), ctx.t("toast.halted"))
+    void runBoardAction("halt", () => api.halt({ boardID: id }), ctx.t("toast.halted"))
   }
 
   const resume = () => {

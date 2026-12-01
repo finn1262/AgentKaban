@@ -148,9 +148,7 @@ export async function registerAgentKabanRpc(
     },
     halt: async (input) => {
       const data = asInput(input)
-      return clean(
-        await manager.rpcHalt(requiredString(data, "boardID"), optionalBoolean(data, "keep_results")),
-      )
+      return clean(await manager.rpcHalt(requiredString(data, "boardID")))
     },
     resume: async (input) => {
       const data = asInput(input)
