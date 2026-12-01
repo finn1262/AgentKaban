@@ -20,6 +20,7 @@ permissions:
   pull-requests: write
   issues: write
   actions: write
+  id-token: write
 
 jobs:
   maintain:
@@ -130,6 +131,38 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Resolve OpenCode Agent app token
+        id: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! printenv ACTIONS_ID_TOKEN_REQUEST_URL >/dev/null || ! printenv ACTIONS_ID_TOKEN_REQUEST_TOKEN >/dev/null; then
+            echo "::warning::OIDC is unavailable; using the workflow token for GitHub writes."
+            echo "token=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          OIDC="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=opencode-github-action" | jq -r '.value // empty')"
+          if [ -z "$OIDC" ]; then
+            echo "::warning::Could not request an OIDC token; using the workflow token for GitHub writes."
+            echo "token=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          RESPONSE="$(curl -fsS -X POST https://api.opencode.ai/exchange_github_app_token -H "Authorization: Bearer $OIDC" || true)"
+          TOKEN="$(jq -r '.token // empty' <<<"$RESPONSE" 2>/dev/null || true)"
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::The OpenCode Agent app token exchange failed; using the workflow token for GitHub writes."
+            echo "token=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::add-mask::$TOKEN"
+          if ! GH_TOKEN="$TOKEN" gh api "repos/$REPO" --jq .full_name >/dev/null 2>&1; then
+            echo "::warning::The OpenCode Agent app token cannot access $REPO; using the workflow token for GitHub writes."
+            echo "token=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "OpenCode Agent app token resolved."
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -201,9 +234,11 @@ jobs:
         id: validate
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          FALLBACK_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ -n "$APP_TOKEN" ]; then export GH_TOKEN="$APP_TOKEN"; else export GH_TOKEN="$FALLBACK_TOKEN"; fi
           if [ ! -s "$VERDICT_PATH" ]; then
             gh pr comment "$PR_NUMBER" --repo "$REPO" --body "## Automated review failed
 
@@ -284,9 +319,11 @@ jobs:
         if: steps.validate.outputs.docs_changed == 'true'
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          FALLBACK_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ -n "$APP_TOKEN" ]; then export GH_TOKEN="$APP_TOKEN"; else export GH_TOKEN="$FALLBACK_TOKEN"; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A -- README.md docs
@@ -297,8 +334,19 @@ jobs:
           fi
           git commit -m "docs: sync documentation for #$PR_NUMBER [skip ci]"
           HEAD_SHA="$(git rev-parse HEAD)"
-          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin "HEAD:$HEAD_REF"
+          push_docs() {
+            AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH" push origin "HEAD:$HEAD_REF"
+          }
+          if ! push_docs; then
+            if [ -n "$APP_TOKEN" ] && [ "$APP_TOKEN" != "$FALLBACK_TOKEN" ]; then
+              echo "::warning::The OpenCode Agent app could not push documentation; retrying with the workflow token."
+              export GH_TOKEN="$FALLBACK_TOKEN"
+              push_docs
+            else
+              exit 1
+            fi
+          fi
           echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
 
       - name: Re-run checks after documentation
@@ -313,9 +361,11 @@ jobs:
       - name: Wait for the pull request head
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          FALLBACK_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ -n "$APP_TOKEN" ]; then export GH_TOKEN="$APP_TOKEN"; else export GH_TOKEN="$FALLBACK_TOKEN"; fi
           LOCAL_HEAD="$(git rev-parse HEAD)"
           for _ in $(seq 1 20); do
             REMOTE_HEAD="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq .headRefOid)"
@@ -331,31 +381,57 @@ jobs:
       - name: Approve pull request
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          FALLBACK_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! gh pr review "$PR_NUMBER" --repo "$REPO" --approve --body "Automated review passed: no blocking issues found. Documentation was updated where needed, and checks passed."; then
-            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "## Automated approval failed
-
-          The review passed, but GitHub did not accept the bot approval. Check that **Allow GitHub Actions to create and approve pull requests** is enabled for this repository. Nothing was merged." || true
-            exit 1
+          if [ -n "$APP_TOKEN" ]; then export GH_TOKEN="$APP_TOKEN"; else export GH_TOKEN="$FALLBACK_TOKEN"; fi
+          approve() {
+            gh pr review "$PR_NUMBER" --repo "$REPO" --approve --body "Automated review passed: no blocking issues found. Documentation was updated where needed, and checks passed."
+          }
+          if approve; then
+            exit 0
           fi
+          if [ -n "$APP_TOKEN" ] && [ "$APP_TOKEN" != "$FALLBACK_TOKEN" ]; then
+            echo "::warning::The OpenCode Agent app could not approve; retrying with the workflow token."
+            export GH_TOKEN="$FALLBACK_TOKEN"
+            if approve; then
+              exit 0
+            fi
+          fi
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "## Automated approval failed
+
+          The review passed, but GitHub did not accept the approval. Check that the OpenCode Agent app is installed with pull request access, or that **Allow GitHub Actions to create and approve pull requests** is enabled. Nothing was merged." || true
+          exit 1
 
       - name: Squash-merge pull request
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          FALLBACK_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ -n "$APP_TOKEN" ]; then export GH_TOKEN="$APP_TOKEN"; else export GH_TOKEN="$FALLBACK_TOKEN"; fi
           HEAD_SHA="$(git rev-parse HEAD)"
           SUBJECT="$PR_TITLE (#$PR_NUMBER)"
           BODY="$(printf 'Automated review: passed.\n\nRelease-Level: %s\n' "$RELEASE_LEVEL")"
-          if ! gh pr merge "$PR_NUMBER" --repo "$REPO" --squash --delete-branch --subject "$SUBJECT" --body "$BODY" --match-head-commit "$HEAD_SHA"; then
-            gh pr comment "$PR_NUMBER" --repo "$REPO" --body "## Automated merge failed
+          merge() {
+            gh pr merge "$PR_NUMBER" --repo "$REPO" --squash --delete-branch --subject "$SUBJECT" --body "$BODY" --match-head-commit "$HEAD_SHA"
+          }
+          if merge; then
+            exit 0
+          fi
+          if [ -n "$APP_TOKEN" ] && [ "$APP_TOKEN" != "$FALLBACK_TOKEN" ]; then
+            echo "::warning::The OpenCode Agent app could not merge; retrying with the workflow token."
+            export GH_TOKEN="$FALLBACK_TOKEN"
+            if merge; then
+              exit 0
+            fi
+          fi
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "## Automated merge failed
 
           The review and checks passed, but GitHub did not merge the pull request. Check the Actions log; the pull request is still open." || true
-            exit 1
-          fi
+          exit 1
 
       - name: Start release
         if: env.RELEASE_LEVEL != 'none'

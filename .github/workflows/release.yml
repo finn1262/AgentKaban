@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           git fetch --tags --force
 
-          if [[ "$(git log -1 --pretty=%s)" == chore\(release\):* ]]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$(git log -1 --pretty=%s)" == chore\(release\):* ]]; then
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "Last commit is a release commit; nothing to do."
             exit 0
@@ -101,24 +101,39 @@ jobs:
 
           CURRENT="$(node -p "require('./package.json').version")"
           LATEST="$(git tag -l 'v*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+          NEEDS_BUMP=true
 
-          if [ -n "$LATEST" ]; then
-            BASE="$LATEST"
-            IFS=. read -r MAJOR MINOR PATCH <<< "$BASE"
-            case "$LEVEL" in
-              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
-              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
-              patch) PATCH=$((PATCH + 1)) ;;
-            esac
-            NEXT="$MAJOR.$MINOR.$PATCH"
-          else
-            NEXT="$CURRENT"
+          if [ -n "$LATEST" ] && [ "$CURRENT" != "$LATEST" ]; then
+            HIGHEST="$(printf '%s\n%s\n' "$CURRENT" "$LATEST" | sort -V | tail -n1)"
+            if [ "$HIGHEST" = "$CURRENT" ] && ! git rev-parse -q --verify "refs/tags/v$CURRENT" >/dev/null; then
+              NEXT="$CURRENT"
+              NEEDS_BUMP=false
+            fi
+          fi
+
+          if [ -z "${NEXT:-}" ]; then
+            if [ -n "$LATEST" ]; then
+              IFS=. read -r MAJOR MINOR PATCH <<< "$LATEST"
+              case "$LEVEL" in
+                major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+                minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+                patch) PATCH=$((PATCH + 1)) ;;
+              esac
+              NEXT="$MAJOR.$MINOR.$PATCH"
+            else
+              NEXT="$CURRENT"
+              NEEDS_BUMP=false
+            fi
           fi
 
           if git rev-parse -q --verify "refs/tags/v$NEXT" >/dev/null; then
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            echo "Tag v$NEXT already exists; nothing to do."
-            exit 0
+            if gh release view "v$NEXT" --repo "$REPO" >/dev/null 2>&1; then
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              echo "Tag and release v$NEXT already exist; nothing to do."
+              exit 0
+            fi
+            echo "Release v$NEXT is missing but its tag exists; publishing it without a version bump."
+            NEEDS_BUMP=false
           fi
 
           {
@@ -127,21 +142,23 @@ jobs:
             echo "next=$NEXT"
             echo "level=$LEVEL"
             echo "pr=$PR"
+            echo "needs_bump=$NEEDS_BUMP"
           } >> "$GITHUB_OUTPUT"
           {
             echo "CURRENT=$CURRENT"
             echo "NEXT=$NEXT"
             echo "LEVEL=$LEVEL"
             echo "PR=$PR"
+            echo "NEEDS_BUMP=$NEEDS_BUMP"
           } >> "$GITHUB_ENV"
 
       - name: Bump version files
-        if: steps.release.outputs.release == 'true'
+        if: steps.release.outputs.release == 'true' && steps.release.outputs.needs_bump == 'true'
         shell: bash
         run: node .github/scripts/bump-version.mjs "$CURRENT" "$NEXT"
 
-      - name: Commit and tag
-        if: steps.release.outputs.release == 'true'
+      - name: Commit version
+        if: steps.release.outputs.release == 'true' && steps.release.outputs.needs_bump == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -156,9 +173,7 @@ jobs:
             exit 1
           fi
           git commit -m "chore(release): v$NEXT [skip ci]"
-          git tag -a "v$NEXT" -m "v$NEXT"
           git push origin HEAD:main
-          git push origin "v$NEXT"
 
       - name: Publish release
         if: steps.release.outputs.release == 'true'
@@ -166,16 +181,16 @@ jobs:
         run: |
           set -euo pipefail
           NAME="$(basename "$REPO")"
-          RECENT="$(git tag -l 'v*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n2 || true)"
-          COUNT="$(printf '%s\n' "$RECENT" | sed '/^$/d' | wc -l)"
-          if [ "$COUNT" -gt 1 ]; then
-            gh release create "v$NEXT" --repo "$REPO" --title "$NAME v$NEXT" --generate-notes --verify-tag
+          PREVIOUS="$(git tag -l 'v*' | grep -vx "v$NEXT" | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+          if [ -n "$PREVIOUS" ]; then
+            gh release create "v$NEXT" --repo "$REPO" --target main --title "$NAME v$NEXT" --generate-notes
           else
-            gh release create "v$NEXT" --repo "$REPO" --title "$NAME v$NEXT" --notes "Initial release." --verify-tag
+            gh release create "v$NEXT" --repo "$REPO" --target main --title "$NAME v$NEXT" --notes "Initial release."
           fi
           {
             echo "### Released $NAME v$NEXT"
             echo
             echo "- Previous version: $CURRENT"
             echo "- Release level: $LEVEL"
+            echo "- Version bump needed: $NEEDS_BUMP"
           } >> "$GITHUB_STEP_SUMMARY"
