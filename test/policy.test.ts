@@ -42,6 +42,10 @@ function draft(title: string, goal = "do the work"): DraftTask {
   return { title, goal }
 }
 
+function taskWithTouches(touches: { read?: string[]; write?: string[] }): Task {
+  return buildTask(makeBoard(), { ...draft("Task"), touches }, 1)
+}
+
 function validResult(): Result {
   return {
     digest: "Implemented the change and the checks pass.",
@@ -399,7 +403,7 @@ describe("policy progress", () => {
 
 describe("policy results", () => {
   it("accepts a valid result at the caps", () => {
-    const task = buildTask(makeBoard(), draft("Task"), 1)
+    const task = taskWithTouches({ write: ["src/**"] })
     expect(validateResult(task, validResult())).toEqual({ ok: true, errors: [] })
 
     const boundary: Result = { ...validResult(), digest: words(60), summary: words(300) }
@@ -407,7 +411,7 @@ describe("policy results", () => {
   })
 
   it("rejects digest and summary over their caps", () => {
-    const task = buildTask(makeBoard(), draft("Task"), 1)
+    const task = taskWithTouches({ write: ["src/**"] })
     const digest = validateResult(task, { ...validResult(), digest: words(61) })
     expect(digest.ok).toBe(false)
     expect(digest.errors.some((error) => /digest: is 61 words; cap is 60/.test(error))).toBe(true)
@@ -418,7 +422,7 @@ describe("policy results", () => {
   })
 
   it("rejects malformed changes, artifacts, verification, and missing arrays", () => {
-    const task = buildTask(makeBoard(), draft("Task"), 1)
+    const task = taskWithTouches({ write: ["src/**"] })
 
     const badChanges = validateResult(task, {
       ...validResult(),
@@ -453,6 +457,80 @@ describe("policy results", () => {
         "followups: must be an array of { title, why }",
       ]),
     )
+  })
+})
+
+describe("policy result touches", () => {
+  it("accepts changes inside a declared write glob", () => {
+    const task = taskWithTouches({ write: ["src/**"] })
+    const result = validateResult(task, validResult())
+    expect(result).toEqual({ ok: true, errors: [] })
+  })
+
+  it("rejects changes outside declared write touches with the path and allowed globs", () => {
+    const task = taskWithTouches({ write: ["src/**"] })
+    const result = validateResult(task, {
+      ...validResult(),
+      changes: [{ path: "docs/readme.md", op: "mod" }],
+    })
+    expect(result.ok).toBe(false)
+    expect(result.errors).toContain(
+      'changes[0].path: reported change "docs/readme.md" is outside declared write touches (allowed: src/**)',
+    )
+  })
+
+  it("rejects changes that are only covered by touches.read", () => {
+    const task = taskWithTouches({ read: ["src/**"], write: ["test/**"] })
+    const readOnly = validateResult(task, validResult())
+    expect(readOnly.ok).toBe(false)
+    expect(readOnly.errors.some((error) => /outside declared write touches/.test(error))).toBe(true)
+
+    const writable = validateResult(task, {
+      ...validResult(),
+      changes: [{ path: "test/policy.test.ts", op: "mod" }],
+    })
+    expect(writable).toEqual({ ok: true, errors: [] })
+  })
+
+  it("accepts changes across multiple write globs and ** patterns", () => {
+    const task = taskWithTouches({
+      read: ["src/**"],
+      write: ["src/**", "test/*.ts", "docs/**/*.md"],
+    })
+    const result = validateResult(task, {
+      ...validResult(),
+      changes: [
+        { path: "src/engine/policy.ts", op: "mod" },
+        { path: "test/policy.test.ts", op: "mod" },
+        { path: "docs/agentkaban/lead-prompt.md", op: "mod" },
+      ],
+    })
+    expect(result).toEqual({ ok: true, errors: [] })
+  })
+
+  it("rejects reported changes when write touches are empty", () => {
+    const task = taskWithTouches({ read: ["src/**"], write: [] })
+    const result = validateResult(task, validResult())
+    expect(result.ok).toBe(false)
+    expect(result.errors).toContain(
+      'changes[0].path: reported change "src/a.ts" is outside declared write touches (allowed: none)',
+    )
+  })
+
+  it("accepts a no-change result with empty write touches", () => {
+    const task = taskWithTouches({ read: ["src/**"], write: [] })
+    const result = validateResult(task, { ...validResult(), changes: [] })
+    expect(result).toEqual({ ok: true, errors: [] })
+  })
+
+  it("keeps artifacts as refs outside write touches", () => {
+    const task = taskWithTouches({ write: [] })
+    const result = validateResult(task, {
+      ...validResult(),
+      changes: [],
+      artifacts: ["artifacts/report.md", ".agentkaban/boards/ses_test/artifacts/T-1/verify-1.txt"],
+    })
+    expect(result).toEqual({ ok: true, errors: [] })
   })
 })
 

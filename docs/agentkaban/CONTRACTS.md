@@ -200,6 +200,10 @@ export function validateProgress(input: { summary: string; step?: string; percen
 
 - Validate aliases unique, cycles, deps exist, path confinement, touches, budgets,
   depth, model tier, review/autonomy. Risk high forces ask + verify.
+- `validateResult` matches every `changes[].path` against `touches.write`
+  (empty write rejects reported changes; read-only paths fail). This is
+  reported-change enforcement on textual paths, not a symlink sandbox. Artifacts
+  are refs: only project-root confinement applies, not `touches.write`.
 - Digest 60 words, summary 300 words, `assume` requires at least one assumption field
   (may be empty only when nothing was assumed).
 

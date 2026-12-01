@@ -768,12 +768,12 @@ const doneResult = {
     changes: {
       type: "array",
       items: change,
-      description: "Files added, modified or deleted.",
+      description: "Files added, modified or deleted. Every path must match a task touches.write glob.",
     },
     artifacts: {
       type: "array",
       items: { type: "string", minLength: 1 },
-      description: "Project-relative artifact refs, never inline bulk text.",
+      description: "Project-relative artifact refs, never inline bulk text. Refs are not writes and are not checked against touches.write.",
     },
     verification: {
       type: "array",

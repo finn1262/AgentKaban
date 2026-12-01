@@ -27,7 +27,7 @@ For each task provide:
 - agent: which worker agent runs it (see kaban_agents); omit to use the board default.
 - context_refs: paths, symbols, or URLs the worker should read. Do not paste large text.
 - accept: command, file_exists, or assert checks that prove the work. Use at least one meaningful check.
-- touches: read and write globs. Be precise; overlapping writes serialize the board.
+- touches: read and write globs. Be precise; overlapping writes serialize the board. kaban_done rejects any reported change outside every write glob; this checks reported paths, not the filesystem (no symlink sandbox).
 - isolation: "worktree" when writes are risky or likely to overlap.
 - autonomy and assume_policy: see below.
 - priority: 0 (most urgent) through 3.
