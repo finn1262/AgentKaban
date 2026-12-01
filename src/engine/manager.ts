@@ -2,7 +2,7 @@ import { readFile, readdir } from "node:fs/promises"
 import { join } from "node:path"
 import { isTerminal, type Board, type BoardStatus, type Check, type ModelRef, type Preset, type Status, type Task } from "../core/types"
 import { describeEvent, type KabanEvent } from "../core/events"
-import { normalizeConfig } from "../core/config"
+import { normalizeConfig, presetPatch } from "../core/config"
 import { normalizeTaskRef, resolveTaskRef } from "../core/ids"
 import { confinePath } from "../core/paths"
 import { BoardStore, type EventInput } from "../store/board-store"
@@ -844,7 +844,9 @@ export class KabanManager implements KabanManagerApi {
       if (board.status === "paused") throw new Error("board is paused: " + (board.paused_reason ?? "repair required"))
       if (board.status === "archived") throw new Error("board is archived")
       const patch: Record<string, unknown> = {}
-      if (input.preset && input.preset !== board.preset) patch.preset = input.preset
+      if (input.preset && input.preset !== board.preset) {
+        Object.assign(patch, { preset: input.preset }, presetPatch(input.preset))
+      }
       if (typeof input.share_findings === "boolean") patch.share_findings = input.share_findings
       if (Object.keys(patch).length) {
         await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch } })
@@ -1337,7 +1339,11 @@ export class KabanManager implements KabanManagerApi {
 
   async setPreset(sessionID: string, preset: Preset): Promise<ActionResult> {
     const runtime = this.requireLead(sessionID)
-    await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch: { preset } } })
+    await this.emit(runtime, {
+      type: "board.config",
+      actor: "lead",
+      data: { patch: { preset, ...presetPatch(preset) } },
+    })
     void this.schedule(sessionID).catch(() => undefined)
     return { ok: true, text: this.decorate(sessionID, "preset set to " + preset) }
   }
