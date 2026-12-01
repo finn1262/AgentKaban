@@ -1,6 +1,6 @@
 {
   "name": "agentkaban",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "Session-scoped delegation board for orchestrator agents in OpenCode",
@@ -9,7 +9,17 @@
     "./rpc": "./src/rpc.ts",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
-  "files": ["src", "dist", "docs", "scripts", "rune", "README.md", "LICENSE", "install.ps1", "install.sh"],
+  "files": [
+    "src",
+    "dist",
+    "docs",
+    "scripts",
+    "rune",
+    "README.md",
+    "LICENSE",
+    "install.ps1",
+    "install.sh"
+  ],
   "scripts": {
     "build": "vite build",
     "dev": "vite build --watch",

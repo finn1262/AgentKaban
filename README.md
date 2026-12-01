@@ -4,7 +4,7 @@ AgentKaban is a **session-scoped delegation board for one lead agent** in OpenCo
 
 The product is agent-only. There is no human task composer, no file-per-task store, and no separate orchestration role: the lead creates the plan and submits it in one `kaban_delegate` call. Workers report back through five tools and never invent identity or touch another task.
 
-> Status: 1.0.0 (AgentKaban revamp). Requires `@opencode/plugin` 2.4.x and OpenCode Desktop. The desktop plugin API is experimental; keep the plugin version pinned to the app.
+> Status: 1.0.1 (AgentKaban revamp). Requires `@opencode/plugin` 2.4.x and OpenCode Desktop. The desktop plugin API is experimental; keep the plugin version pinned to the app.
 
 ## Why it exists
 
