@@ -210,9 +210,8 @@ export function TaskDrawer(props: TaskDrawerProps) {
               </Show>
               <div class="akb-value">
                 <time datetime={new Date(progress().updated_at).toISOString()}>
-                  {"updated " + formatRelative(progress().updated_at, Date.now())}
+                  {"updated " + formatRelative(progress().updated_at, Date.now()) + " · " + formatClock(progress().updated_at)}
                 </time>
-                {" · " + formatClock(progress().updated_at)}
               </div>
             </section>
           )}
@@ -570,6 +569,7 @@ export function TaskDrawer(props: TaskDrawerProps) {
             class="akb-btn akb-btn--danger"
             type="button"
             disabled={!canCancel()}
+            title={canCancel() ? "Cancel this task" : "Cancel is unavailable for terminal tasks"}
             onClick={props.onCancel}
           >
             {ctx.t("task.cancel")}

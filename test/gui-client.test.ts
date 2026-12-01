@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import type { BoardSummaryView, EventView } from "../src/rpc"
 import {
@@ -172,10 +173,27 @@ describe("client helpers", () => {
     const merged = mergeEvents([event(2), event(1)], [event(2, { text: "newer" })], [event(3)])
     expect(merged.map((value) => value.seq)).toEqual([3, 2, 1])
     expect(merged[1].text).toBe("newer")
+  })
 
-    const many = Array.from({ length: MAX_EVENTS + 5 }, (_, index) => event(index + 1))
-    expect(mergeEvents(many)).toHaveLength(MAX_EVENTS)
-    expect(mergeEvents(many)[0].seq).toBe(MAX_EVENTS + 5)
+  it("keeps event history beyond the DOM window and dedupes overlapping pages", () => {
+    const total = MAX_EVENTS + 75
+    const firstPage = Array.from({ length: 120 }, (_, index) => event(index + 1))
+    const secondPage = Array.from({ length: 150 }, (_, index) => event(index + 51))
+    const merged = mergeEvents(firstPage, secondPage)
+    expect(merged).toHaveLength(200)
+    expect(merged.map((value) => value.seq)).toEqual(
+      Array.from({ length: 200 }, (_, index) => 200 - index),
+    )
+
+    const history = Array.from({ length: total }, (_, index) =>
+      event(index + 1, { text: "first pass " + index }),
+    )
+    const replay = history.map((value) => event(value.seq, { text: "newer pass " + value.seq }))
+    const all = mergeEvents(history, replay)
+    expect(all).toHaveLength(total)
+    expect(all[0].seq).toBe(total)
+    expect(all[total - 1].seq).toBe(1)
+    expect(all[0].text).toBe("newer pass " + total)
   })
 })
 
@@ -219,5 +237,39 @@ describe("rpc client factory", () => {
   it("keeps changed subscription safe when the host has no event stream", () => {
     const client = createKabanClient({ client: { rpc: () => ({}) } })
     expect(() => subscribeChanged(client, () => {})()).not.toThrow()
+  })
+})
+
+describe("gui app change handling", () => {
+  const source = readFileSync("src/gui/app.tsx", "utf8")
+  const between = (start: string, end: string): string => {
+    const from = source.indexOf(start)
+    expect(from).toBeGreaterThanOrEqual(0)
+    const to = source.indexOf(end, from)
+    expect(to).toBeGreaterThan(from)
+    return source.slice(from, to)
+  }
+
+  it("refreshes the changed board instead of reloading every host directory", () => {
+    const onChanged = between("const onChanged", "onMount(() =>")
+    expect(onChanged).toContain("change.boardID")
+    expect(onChanged).toContain("refreshChanged()")
+    expect(onChanged).not.toContain("loadAll(")
+
+    const refresh = between("const refreshChanged", "const onChanged")
+    expect(refresh).toContain("loadBoard(selected, false)")
+    expect(refresh).toContain("api.boards({ directory })")
+    expect(refresh).not.toContain("loadAll(")
+  })
+
+  it("still performs full host discovery on first load and manual refresh", () => {
+    expect(source).toContain("void loadAll(true)")
+    expect(source).toContain("void loadAll(false)")
+  })
+
+  it("keeps paging available after the DOM event window fills", () => {
+    const hasMore = between("const hasMore", "\n")
+    expect(hasMore).toContain("nextCursor() !== undefined")
+    expect(hasMore).not.toContain("MAX_EVENTS")
   })
 })
