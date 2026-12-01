@@ -483,6 +483,27 @@ describe("policy results", () => {
       followups: [{ title: "x".repeat(4001), why: "ok" }],
     })
     expect(followup.errors.some((error) => /followups\[0\]\.title: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const followupWhy = validateResult(task, {
+      ...validResult(),
+      followups: [{ title: "ok", why: "x".repeat(4001) }],
+    })
+    expect(followupWhy.errors.some((error) => /followups\[0\]\.why: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const artifactPath = validateResult(task, { ...validResult(), artifacts: ["a".repeat(1001)] })
+    expect(artifactPath.errors.some((error) => /artifacts\[0\]: is 1001 characters; cap is 1000/.test(error))).toBe(true)
+
+    const outputRef = validateResult(task, {
+      ...validResult(),
+      verification: [{ check: "ok", ok: true, output_ref: "a".repeat(1001) }],
+    })
+    expect(outputRef.errors.some((error) => /verification\[0\]\.output_ref: is 1001 characters; cap is 1000/.test(error))).toBe(true)
+
+    const digest = validateResult(task, { ...validResult(), digest: "x".repeat(4001) })
+    expect(digest.errors.some((error) => /digest: is 4001 characters; cap is 4000/.test(error))).toBe(true)
+
+    const summary = validateResult(task, { ...validResult(), summary: "x".repeat(4001) })
+    expect(summary.errors.some((error) => /summary: is 4001 characters; cap is 4000/.test(error))).toBe(true)
   })
 
   it("rejects malformed changes, artifacts, verification, and missing arrays", () => {
@@ -544,6 +565,7 @@ describe("policy input text", () => {
     expect(validateBlock({ reason: "API down", evidence: "artifacts/error.txt" })).toEqual({ ok: true, errors: [] })
     expect(validateBlock({ reason: "" }).ok).toBe(false)
     expect(validateBlock({ reason: "API down", evidence: "x".repeat(4001) }).ok).toBe(false)
+    expect(validateBlock({ reason: "API down", evidence: "x".repeat(4000) }).ok).toBe(true)
     expect(validateBlock({ reason: "x".repeat(4001) }).ok).toBe(false)
   })
 
@@ -552,6 +574,7 @@ describe("policy input text", () => {
     expect(validateRetryNote("try again")).toEqual({ ok: true, errors: [] })
     expect(validateRetryNote("").ok).toBe(false)
     expect(validateRetryNote("x".repeat(2001)).ok).toBe(false)
+    expect(validateRetryNote("x".repeat(2000)).ok).toBe(true)
   })
 })
 
