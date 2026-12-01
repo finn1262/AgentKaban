@@ -228,7 +228,7 @@ describe("registerAgentKabanRpc", () => {
     )
     await handlers.retry({ boardID: "ses_board", taskID: "T-1", note: "try again" }, context)
     await handlers.cancel({ boardID: "ses_board", taskID: "T-1", cascade: true }, context)
-    await handlers.halt({ boardID: "ses_board", keep_results: true }, context)
+    await handlers.halt({ boardID: "ses_board" }, context)
     await handlers.resume({ boardID: "ses_board" }, context)
     await handlers.setPreset(
       { boardID: "ses_board", preset: "strict", idempotency_key: "k2" },
@@ -239,7 +239,7 @@ describe("registerAgentKabanRpc", () => {
     expect(raw.rpcAnswer).toHaveBeenCalledWith("ses_board", "T-1", "yes", "k1")
     expect(raw.rpcRetry).toHaveBeenCalledWith("ses_board", "T-1", "try again", undefined)
     expect(raw.rpcCancel).toHaveBeenCalledWith("ses_board", "T-1", true, undefined)
-    expect(raw.rpcHalt).toHaveBeenCalledWith("ses_board", true)
+    expect(raw.rpcHalt).toHaveBeenCalledWith("ses_board")
     expect(raw.rpcResume).toHaveBeenCalledWith("ses_board")
     expect(raw.rpcSetPreset).toHaveBeenCalledWith("ses_board", "strict", "k2")
     expect(raw.summary).toHaveBeenCalledWith("C:\\repo")

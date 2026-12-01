@@ -18,7 +18,6 @@ export const HARD_LIMITS = {
   debounce_ms: { min: 0, max: 10_000 },
   budget_tokens: { min: 0, max: 100_000_000 },
   budget_usd: { min: 0, max: 10_000 },
-  auto_retry_on_expiry: { min: 0, max: 1 },
 } as const
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -66,7 +65,6 @@ export const DEFAULT_CONFIG: Readonly<BoardConfig> = Object.freeze({
   default_autonomy: "assume",
   review_default: "verify",
   share_findings: false,
-  auto_retry_on_expiry: 0,
   model_tiers: {},
 })
 
@@ -97,7 +95,10 @@ export function presetPatch(preset: Preset): PresetPatch {
 
 export function normalizeConfig(input: Partial<BoardConfig> | undefined): BoardConfig {
   const preset = input?.preset && PRESETS.includes(input.preset) ? input.preset : "balanced"
-  const base = { ...DEFAULT_CONFIG, ...PRESET_DEFAULTS[preset], ...input, preset }
+  // Strip the retired option so an old board config cannot keep it alive.
+  const sanitized = { ...(input ?? {}) } as Partial<BoardConfig> & Record<string, unknown>
+  delete sanitized.auto_retry_on_expiry
+  const base = { ...DEFAULT_CONFIG, ...PRESET_DEFAULTS[preset], ...sanitized, preset }
   const review: ReviewGate =
     base.review_default === "none" || base.review_default === "verify" || typeof base.review_default === "object"
       ? base.review_default
@@ -115,7 +116,6 @@ export function normalizeConfig(input: Partial<BoardConfig> | undefined): BoardC
     debounce_ms: clamp(base.debounce_ms, HARD_LIMITS.debounce_ms.min, HARD_LIMITS.debounce_ms.max),
     budget_tokens: clamp(base.budget_tokens, HARD_LIMITS.budget_tokens.min, HARD_LIMITS.budget_tokens.max),
     budget_usd: clamp(base.budget_usd, HARD_LIMITS.budget_usd.min, HARD_LIMITS.budget_usd.max),
-    auto_retry_on_expiry: clamp(base.auto_retry_on_expiry, HARD_LIMITS.auto_retry_on_expiry.min, HARD_LIMITS.auto_retry_on_expiry.max),
     model_tiers: base.model_tiers ?? {},
     review_default: review,
   }

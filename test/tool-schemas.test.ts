@@ -138,6 +138,7 @@ describe("kaban_delegate", () => {
     expect(fields.description.type).toBe("string")
     expect(fields.description.minLength).toBe(1)
     expect(fields.description.maxLength).toBe(500)
+    expect(fields.goal.maxLength).toBe(20000)
     expect(required(asDict(props(root).tasks.items)).sort()).toEqual(["goal", "title"])
     expect(fields.alias.pattern).toBe("^[A-Za-z0-9_-]{1,32}$")
     expect(fields.budget.properties.max_turns.type).toBe("integer")
@@ -232,6 +233,8 @@ describe("lead mutations", () => {
     const root = asDict(answerInput)
     expect(required(root)).toEqual(["task", "answer"])
     expect(props(root).answer.minLength).toBe(1)
+    expect(props(root).answer.maxLength).toBe(20000)
+    expect(props(root).amend.properties.goal.maxLength).toBe(20000)
     expect(keys(props(root).amend)).toEqual(["accept", "budget", "goal", "touches"])
     expect(props(root).idempotency_key.type).toBe("string")
   })
@@ -254,6 +257,7 @@ describe("lead mutations", () => {
       "touches",
     ])
     expect(props(root).patch.properties.description.maxLength).toBe(500)
+    expect(props(root).patch.properties.goal.maxLength).toBe(20000)
   })
 
   it("message caps text at 2000 characters", () => {
@@ -266,6 +270,7 @@ describe("lead mutations", () => {
     const root = asDict(retryInput)
     expect(required(root)).toEqual(["task"])
     expect(props(root).note.type).toBe("string")
+    expect(props(root).note.maxLength).toBe(2000)
     expect(props(root).changes.items.type).toBe("string")
     expect(props(root).continue_in.type).toBe("string")
   })
@@ -276,11 +281,11 @@ describe("lead mutations", () => {
     expect(props(root).cascade.type).toBe("boolean")
   })
 
-  it("halt pauses the board and has no required fields", () => {
+  it("halt pauses the board and only accepts a reason plus replay key", () => {
     const root = asDict(haltInput)
     expect(root.required).toBeUndefined()
-    expect(keys(root)).toEqual(["idempotency_key", "keep_results", "reason"])
-    expect(props(root).keep_results.type).toBe("boolean")
+    expect(keys(root)).toEqual(["idempotency_key", "reason"])
+    expect(props(root).reason.maxLength).toBe(4000)
     expect(props(root).idempotency_key.type).toBe("string")
   })
 })
@@ -290,6 +295,7 @@ describe("worker mutations", () => {
     const root = asDict(noteInput)
     expect(required(root)).toEqual(["text"])
     expect(props(root).text.type).toBe("string")
+    expect(props(root).text.maxLength).toBe(4000)
     expect(props(root).finding.type).toBe("boolean")
     expect(props(root).idempotency_key.type).toBe("string")
   })
@@ -326,6 +332,21 @@ describe("worker mutations", () => {
     expect(required(result.properties.verification.items).sort()).toEqual(["check", "ok"])
     expect(result.properties.verification.items.properties.ok.type).toBe("boolean")
     expect(required(result.properties.followups.items).sort()).toEqual(["title", "why"])
+
+    expect(result.properties.digest.maxLength).toBe(4000)
+    expect(result.properties.summary.maxLength).toBe(4000)
+    expect(result.properties.changes.maxItems).toBe(500)
+    expect(result.properties.changes.items.properties.path.maxLength).toBe(1000)
+    expect(result.properties.artifacts.maxItems).toBe(500)
+    expect(result.properties.artifacts.items.maxLength).toBe(1000)
+    expect(result.properties.verification.maxItems).toBe(100)
+    expect(result.properties.verification.items.properties.check.maxLength).toBe(4000)
+    expect(result.properties.verification.items.properties.output_ref.maxLength).toBe(1000)
+    expect(result.properties.assumptions.maxItems).toBe(50)
+    expect(result.properties.assumptions.items.maxLength).toBe(4000)
+    expect(result.properties.followups.maxItems).toBe(50)
+    expect(result.properties.followups.items.properties.title.maxLength).toBe(4000)
+    expect(result.properties.followups.items.properties.why.maxLength).toBe(4000)
   })
 
   it("accepts a representative typed result", () => {
@@ -352,11 +373,13 @@ describe("worker mutations", () => {
     expect(props(root).recommended.type).toBe("string")
   })
 
-  it("block requires a reason and accepts evidence and dependencies", () => {
+  it("block requires a reason and caps evidence without a dead dependency option", () => {
     const root = asDict(blockInput)
     expect(required(root)).toEqual(["reason"])
+    expect(props(root).reason.maxLength).toBe(4000)
     expect(props(root).evidence.type).toBe("string")
-    expect(props(root).depends_on.items.type).toBe("string")
+    expect(props(root).evidence.maxLength).toBe(4000)
+    expect(props(root).depends_on).toBeUndefined()
   })
 })
 

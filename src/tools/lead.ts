@@ -228,7 +228,7 @@ export async function registerLeadTools(
     editor.add({
       name: "kaban_halt",
       description:
-        "Pause the whole board when dispatch must stop for intervention. Running workers are not interrupted and their results are kept unless keep_results is false.",
+        "Pause the whole board when dispatch must stop for intervention. Running workers are not interrupted and their results are kept.",
       input: haltInput,
       execute: async (input, context) =>
         runAction("kaban_halt", context, (sessionID) => manager.halt(sessionID, input as HaltInput)),
