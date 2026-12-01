@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { KabanManager } from "../src/engine/manager"
 import { createVerifierRunner } from "../src/engine/verifier"
+import { BoardStore } from "../src/store/board-store"
 import type { AgentCatalog, AgentDescriptor, CommandResult, SessionHost } from "../src/core/ports"
 import type { Result } from "../src/core/types"
 
@@ -287,6 +288,66 @@ describe("KabanManager", () => {
     await waitFor(() => sessions.prompts.length >= 2)
     expect(sessions.created.length).toBeGreaterThanOrEqual(2)
     expect(sessions.created[1].id).not.toBe(first)
+  })
+
+  it("rejects a delegation batch that would overshoot the hourly creation limit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "agentkaban-manager-"))
+    roots.push(root)
+    const clock = new FakeClock()
+    // BoardStore timestamps new events with Date.now(); keep the fake clock aligned so
+    // the rolling window and the seeded board start from the same instant.
+    clock.current = Date.now()
+    const seed = new BoardStore({ boardID: LEAD, directory: root, now: () => clock.now() })
+    await seed.open()
+    await seed.append({
+      type: "board.config",
+      actor: "lead",
+      data: { patch: { max_tasks_per_hour: 3, max_concurrent: 1 } },
+    })
+    await seed.close()
+
+    const manager = new KabanManager({
+      directory: root,
+      sessions: new FakeSessions(),
+      verifier: createVerifierRunner(),
+      clock,
+    })
+    await manager.start()
+
+    const first = await manager.delegate(LEAD, {
+      tasks: [
+        { title: "A", goal: "Do A", review: "none" },
+        { title: "B", goal: "Do B", review: "none" },
+      ],
+    })
+    expect(first.tasks).toHaveLength(2)
+
+    await expect(
+      manager.delegate(LEAD, {
+        tasks: [
+          { title: "C", goal: "Do C", review: "none" },
+          { title: "D", goal: "Do D", review: "none" },
+        ],
+      }),
+    ).rejects.toThrow(/creation rate limit reached: 2 tasks requested but only 1 of 3 remain/)
+
+    // The rejected batch creates nothing and leaves the remaining allowance intact.
+    expect((await manager.boardView(LEAD)).tasks).toHaveLength(2)
+
+    const third = await manager.delegate(LEAD, {
+      tasks: [{ title: "C", goal: "Do C", review: "none" }],
+    })
+    expect(third.tasks).toHaveLength(1)
+
+    clock.advance(2 * 60 * 60_000)
+    const afterReset = await manager.delegate(LEAD, {
+      tasks: [
+        { title: "D", goal: "Do D", review: "none" },
+        { title: "E", goal: "Do E", review: "none" },
+      ],
+    })
+    expect(afterReset.tasks).toHaveLength(2)
+    await manager.dispose()
   })
 
   it("validates task description on delegate and amend and round-trips it", async () => {

@@ -850,8 +850,6 @@ export class KabanManager implements KabanManagerApi {
         await this.emit(runtime, { type: "board.config", actor: "lead", data: { patch } })
         board = runtime.store.state
       }
-      const rate = creationAllowed(board, this.now())
-      if (!rate.ok) throw new Error("creation rate limit reached: " + (rate.reason ?? "try later"))
       const resolved = await this.resolveAgentDrafts(board.directory, input.tasks as DraftTask[])
       if (resolved.errors.length) {
         throw new Error("delegation rejected:\n" + resolved.errors.slice(0, 12).map((error) => "  " + error).join("\n"))
@@ -862,6 +860,25 @@ export class KabanManager implements KabanManagerApi {
           .slice(0, 12)
           .map((error) => "  " + (error.index === undefined ? "" : "task " + (error.index + 1) + " ") + (error.field ?? "") + ": " + error.message)
         throw new Error("delegation rejected:\n" + lines.join("\n") + (validated.errors.length > 12 ? "\n  (" + (validated.errors.length - 12) + " more)" : ""))
+      }
+      // The whole batch must fit: validateDrafts may not change the count, but using the
+      // created tasks keeps the check tied to what is actually about to be written.
+      const rate = creationAllowed(board, this.now(), validated.tasks.length)
+      if (!rate.ok) {
+        const remaining = rate.remaining ?? 0
+        const requested = rate.requested ?? validated.tasks.length
+        const limit = rate.limit ?? board.config.max_tasks_per_hour
+        throw new Error(
+          "creation rate limit reached: " +
+            requested +
+            " task" +
+            (requested === 1 ? "" : "s") +
+            " requested but only " +
+            remaining +
+            " of " +
+            limit +
+            " remain in this hour; try again after the window resets",
+        )
       }
       const created: DelegateTaskResult[] = []
       for (const task of validated.tasks) {
