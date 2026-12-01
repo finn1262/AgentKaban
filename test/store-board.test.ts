@@ -346,6 +346,31 @@ describe("BoardStore", () => {
     expect(capped.events).toHaveLength(6)
   })
 
+  it("readAllEvents returns complete task history beyond the readEvents page clamp", async () => {
+    const dir = await tempDir()
+    const store = createStore(dir)
+    await store.open()
+    await store.append(taskCreated())
+    const noteCount = 260
+    await store.appendMany(Array.from({ length: noteCount }, (_, index) => note("history " + (index + 1))))
+
+    const page = await store.readEvents(1, 5000)
+    expect(page.events).toHaveLength(200)
+    expect(page.next).toBe(201)
+
+    const all = await store.readAllEvents()
+    expect(all).toHaveLength(noteCount + 2)
+    expect(all.map((event) => event.seq)).toEqual(
+      Array.from({ length: noteCount + 2 }, (_, index) => index + 1),
+    )
+    const taskEvents = all.filter((event) => event.task === "T-1")
+    expect(taskEvents).toHaveLength(noteCount)
+    expect(taskEvents[taskEvents.length - 1]).toMatchObject({
+      type: "task.note",
+      data: { text: "history " + noteCount },
+    })
+  })
+
   it("tolerates and repairs a truncated final line", async () => {
     const dir = await tempDir()
     const store = createStore(dir)

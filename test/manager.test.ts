@@ -350,6 +350,29 @@ describe("KabanManager", () => {
     expect(replaced?.step).toBeUndefined()
   })
 
+  it("serves complete task history past the events page clamp from get and taskView", async () => {
+    const { manager, sessions } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "History", goal: "Keep every event", review: "none" }] })
+    await waitFor(() => sessions.prompts.length === 1)
+    const worker = sessions.created[0].id
+
+    for (let index = 1; index <= 210; index += 1) {
+      await manager.progress(worker, { summary: "history step " + index, percent: index % 100 })
+    }
+
+    const page = await manager.events(LEAD, 1, 1000)
+    expect(page.events).toHaveLength(200)
+    expect(page.next).toBe(201)
+
+    const got = await manager.get(LEAD, { task: "T-1" })
+    expect(got.events.length).toBeGreaterThan(200)
+    expect(got.events[got.events.length - 1]?.text).toBe("progress: history step 210 (10%)")
+
+    const view = await manager.taskView(LEAD, "T-1")
+    expect(view.events.length).toBe(got.events.length)
+    expect(view.events[view.events.length - 1]?.text).toBe("progress: history step 210 (10%)")
+  }, 60_000)
+
   it("round-trips task description and progress across a restart", async () => {
     const clock = new FakeClock()
     const first = await setup({ clock })

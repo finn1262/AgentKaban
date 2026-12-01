@@ -360,6 +360,7 @@ export class BoardStore {
     })
   }
 
+  /** Paginated UI reads; a single page is clamped to MAX_READ_LIMIT (200) events. */
   async readEvents(cursor = 1, limit = DEFAULT_READ_LIMIT): Promise<{ events: KabanEvent[]; next?: number }> {
     if (!this.current) throw new Error("BoardStore is not open")
     const start = readCursor(cursor)
@@ -370,6 +371,17 @@ export class BoardStore {
     const finalSeq = this.events.length ? this.events[this.events.length - 1].seq : 0
     if (last && last.seq < finalSeq) return { events: selected, next: last.seq + 1 }
     return { events: selected }
+  }
+
+  /**
+   * Complete in-memory history once pending appends drain. Engine lookups such as
+   * kaban_get and taskView use this so task events are never lost to the readEvents
+   * page clamp; UI paging must keep using readEvents(cursor, limit).
+   */
+  async readAllEvents(): Promise<KabanEvent[]> {
+    if (!this.current) throw new Error("BoardStore is not open")
+    await this.queue
+    return [...this.events]
   }
 
   async logTail(taskID: string, lines = DEFAULT_TAIL_LINES): Promise<string> {

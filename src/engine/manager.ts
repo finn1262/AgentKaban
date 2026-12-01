@@ -1100,7 +1100,7 @@ export class KabanManager implements KabanManagerApi {
     const task = this.resolveTask(board, input.task)
     const fields = input.fields && input.fields.length ? input.fields : []
     const wantsProgress = fields.includes("progress")
-    const events = (await runtime.store.readEvents(1, 5000)).events
+    const events = (await runtime.store.readAllEvents())
       .filter((event) => event.task === task.id)
       .map(eventView)
     const sections: string[] = [oneLineTask(task)]
@@ -1617,7 +1617,7 @@ export class KabanManager implements KabanManagerApi {
     const board = runtime.store.state
     const task = board.tasks[taskID]
     if (!task) throw new Error("unknown task " + taskID)
-    const events = (await runtime.store.readEvents(1, 5000)).events.filter((event) => event.task === task.id).map(eventView)
+    const events = (await runtime.store.readAllEvents()).filter((event) => event.task === task.id).map(eventView)
     return { task, events }
   }
 
