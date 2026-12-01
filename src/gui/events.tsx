@@ -2,7 +2,7 @@ import { For, Show, createEffect, createSignal, onMount } from "solid-js"
 import { usePlugin } from "@opencode/plugin/gui"
 import type { definition } from "./definition"
 import type { EventView } from "../rpc"
-import { formatClock, isImmediateEvent, sortEventsNewestFirst } from "./client"
+import { MAX_EVENTS, formatClock, isImmediateEvent, sortEventsNewestFirst } from "./client"
 
 export interface EventsStreamProps {
   readonly boardID: string
@@ -30,7 +30,7 @@ export function EventsStream(props: EventsStreamProps) {
     queueMicrotask(() => setLive(true))
   })
 
-  const ordered = () => sortEventsNewestFirst(props.events)
+  const ordered = () => sortEventsNewestFirst(props.events).slice(0, MAX_EVENTS)
 
   return (
     <aside class="akb-side" aria-label="Event stream">

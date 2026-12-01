@@ -109,7 +109,12 @@ export function computeLayout(
     if (visiting.has(id)) return 0
     visiting.add(id)
     let rank = 0
-    for (const dep of dependencies.get(id) ?? []) rank = Math.max(rank, rankOf(dep) + 1)
+    for (const dep of dependencies.get(id) ?? []) {
+      // Back edges that close a cycle must not contribute to rank; otherwise a cycle's
+      // rank grows with its length (and can overflow the finite-rank guarantee).
+      if (visiting.has(dep)) continue
+      rank = Math.max(rank, rankOf(dep) + 1)
+    }
     visiting.delete(id)
     ranks.set(id, rank)
     return rank

@@ -570,7 +570,7 @@ export function App(props: AppProps) {
       </header>
 
       <div class="akb-body" inert={selectedTask() ? true : undefined}>
-        <nav class="akb-rail" aria-label={ctx.t("board.list")}>
+        <nav class="akb-rail" aria-label="Boards">
           <div class="akb-rail-title">{ctx.t("board.list")}</div>
           <For each={boards()}>
             {(board) => (
