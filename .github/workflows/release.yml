@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - .github/**
+      - docs/**
+      - README.md
+      - CHANGELOG.md
+  workflow_dispatch:
+    inputs:
+      level:
+        description: Version bump
+        required: true
+        type: choice
+        options: [auto, patch, minor, major, none]
+        default: auto
+      pr:
+        description: Pull request number (optional)
+        required: false
+        type: string
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Resolve release
+        id: release
+        shell: bash
+        env:
+          REQUESTED_LEVEL: ${{ inputs.level }}
+          REQUESTED_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          if [[ "$(git log -1 --pretty=%s)" == chore\(release\):* ]]; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Last commit is a release commit; nothing to do."
+            exit 0
+          fi
+
+          LEVEL="$REQUESTED_LEVEL"
+          if [ -z "$LEVEL" ]; then LEVEL=auto; fi
+          PR="$REQUESTED_PR"
+          if [ -z "$PR" ]; then
+            PR="$(gh api "repos/$REPO/commits/$GITHUB_SHA/pulls" --jq '.[0].number // empty' 2>/dev/null || true)"
+          fi
+
+          if [ -n "$PR" ]; then
+            PR_JSON="$(gh pr view "$PR" --repo "$REPO" --json title,files,labels)"
+            if [ "$LEVEL" = "auto" ]; then
+              LABELS="$(jq -r '.labels[]?.name' <<<"$PR_JSON")"
+              if grep -qx 'release:major' <<<"$LABELS"; then
+                LEVEL=major
+              elif grep -qx 'release:minor' <<<"$LABELS"; then
+                LEVEL=minor
+              elif grep -qx 'release:patch' <<<"$LABELS"; then
+                LEVEL="patch"
+              fi
+            fi
+            if [ "$LEVEL" = "auto" ]; then
+              NON_DOC="$(jq -r '.files[].path' <<<"$PR_JSON" | grep -Ev '^(README\.md|CHANGELOG\.md|docs/|\.github/)' || true)"
+              if [ -z "$NON_DOC" ]; then
+                echo "release=false" >> "$GITHUB_OUTPUT"
+                echo "Only documentation or automation changed; no release."
+                exit 0
+              fi
+              LEVEL="patch"
+            fi
+          elif [ "$LEVEL" = "auto" ]; then
+            LEVEL="patch"
+          fi
+
+          if [ "$LEVEL" = "none" ]; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Release skipped by request."
+            exit 0
+          fi
+
+          CURRENT="$(node -p "require('./package.json').version")"
+          LATEST="$(git tag -l 'v*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+
+          if [ -n "$LATEST" ]; then
+            BASE="$LATEST"
+            IFS=. read -r MAJOR MINOR PATCH <<< "$BASE"
+            case "$LEVEL" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              patch) PATCH=$((PATCH + 1)) ;;
+            esac
+            NEXT="$MAJOR.$MINOR.$PATCH"
+          else
+            NEXT="$CURRENT"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/v$NEXT" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "Tag v$NEXT already exists; nothing to do."
+            exit 0
+          fi
+
+          {
+            echo "release=true"
+            echo "current=$CURRENT"
+            echo "next=$NEXT"
+            echo "level=$LEVEL"
+            echo "pr=$PR"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "CURRENT=$CURRENT"
+            echo "NEXT=$NEXT"
+            echo "LEVEL=$LEVEL"
+            echo "PR=$PR"
+          } >> "$GITHUB_ENV"
+
+      - name: Bump version files
+        if: steps.release.outputs.release == 'true'
+        shell: bash
+        run: node .github/scripts/bump-version.mjs "$CURRENT" "$NEXT"
+
+      - name: Commit and tag
+        if: steps.release.outputs.release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json
+          if [ -f rune/plugin.toml ]; then git add rune/plugin.toml; fi
+          if [ -f README.md ]; then git add README.md; fi
+          if [ -d docs ]; then git add docs; fi
+          if git diff --cached --quiet; then
+            echo "::error::No version files changed."
+            exit 1
+          fi
+          git commit -m "chore(release): v$NEXT [skip ci]"
+          git tag -a "v$NEXT" -m "v$NEXT"
+          git push origin HEAD:main
+          git push origin "v$NEXT"
+
+      - name: Publish release
+        if: steps.release.outputs.release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="$(basename "$REPO")"
+          RECENT="$(git tag -l 'v*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n2 || true)"
+          COUNT="$(printf '%s\n' "$RECENT" | sed '/^$/d' | wc -l)"
+          if [ "$COUNT" -gt 1 ]; then
+            gh release create "v$NEXT" --repo "$REPO" --title "$NAME v$NEXT" --generate-notes --verify-tag
+          else
+            gh release create "v$NEXT" --repo "$REPO" --title "$NAME v$NEXT" --notes "Initial release." --verify-tag
+          fi
+          {
+            echo "### Released $NAME v$NEXT"
+            echo
+            echo "- Previous version: $CURRENT"
+            echo "- Release level: $LEVEL"
+          } >> "$GITHUB_STEP_SUMMARY"
