@@ -63,9 +63,9 @@ describe("AgentKaban all-sessions kanban", () => {
     expect(kanban).toMatch(/statuses = \{ failed = true, cancelled = true \}/)
   })
 
-  it("uses fixed 300pt lanes with a horizontal scroller on wide panels", () => {
+  it("uses fixed 312pt lanes with a horizontal scroller on wide panels", () => {
     expect(kanban).toMatch(/WIDE_MIN_WIDTH = 760/)
-    expect(kanban).toMatch(/LANE_WIDTH = 300/)
+    expect(kanban).toMatch(/LANE_WIDTH = 312/)
     expect(kanban).toMatch(/wide = props\.placement ~= "mobile" and width >= WIDE_MIN_WIDTH/)
 
     expect(kanban).toMatch(/key = "kanban-lanes"[\s\S]{0,220}?grow = 1[\s\S]{0,80}?minH = 0[\s\S]{0,200}?scrollX = true[\s\S]{0,80}?wrap = false/)
@@ -110,11 +110,11 @@ describe("AgentKaban all-sessions kanban", () => {
     expect(kanban).toContain('"attempt "')
     expect(kanban).toContain("task.waiting_reason")
     expect(kanban).toContain("clampPercent(progress.percent)")
-    expect(kanban).toContain("progressBar(percent, 3)")
+    expect(kanban).toContain("progressBar(percent, 3, accent)")
     expect(kanban).toContain('"after " .. joined')
     expect(kanban).toContain('"updated " .. relativeTime(updated)')
 
-    const titleBlock = kanban.match(/ui\.text\(title, \{[\s\S]{0,220}?\}\)/)?.[0] ?? ""
+    const titleBlock = kanban.match(/ui\.text\(title, \{[\s\S]{0,400}?\}\)/)?.[0] ?? ""
     expect(titleBlock).toContain("wrap = true")
     expect(titleBlock).not.toContain("truncate = true")
   })
