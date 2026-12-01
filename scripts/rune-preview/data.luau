@@ -2,6 +2,7 @@
 -- Sample board for the headless Rune panel preview. This file is copied into a
 -- temporary plugin folder by scripts/preview-rune-panel.mjs; it is not shipped.
 local previewWidth = 1000
+local previewMode = "session"
 
 local now = os.time() * 1000
 
@@ -216,11 +217,159 @@ local events = {
     { seq = 10, at = now - 30000, type = "task.progress", actor = "worker", task = "T-2", text = "T-2 45% layout: tightening the detail hierarchy" },
 }
 
+-- A second live board so the all-sessions preview can prove that cards come
+-- from more than the primary session. Its task ids repeat on purpose: card keys
+-- combine the board id and the task id.
+local releaseBoard = {
+    id = "ses_preview_release",
+    directory = "C:/Users/daved/AgentKaban",
+    project = "Release Notes",
+    status = "active",
+    preset = "strict",
+    running = 1,
+    waitingLead = 1,
+    pending = 1,
+    done = 1,
+    failed = 0,
+    pausedReason = "",
+    budget = { tokens = 12800, cost_usd = 0.08 },
+    agents = agents,
+}
+
+local releaseTasks = {
+    {
+        id = "T-1",
+        title = "Publish the native panel release notes",
+        status = "running",
+        priority = 1,
+        agent = "general",
+        attempt = 2,
+        risk = "normal",
+        isolation = "shared",
+        autonomy = "assume",
+        description = "Turn the view-mode contract into a short release note for the desktop update.",
+        goal = "Ship a release note that explains the session, all-sessions and specific modes.",
+        depends_on = { "T-3" },
+        session = "ses_preview_release_worker",
+        progress = { summary = "Drafting the all-sessions section and attaching screenshots", step = "draft", percent = 60, updated_at = now - 45000 },
+        created_at = now - 600000,
+        updated_at = now - 45000,
+        started_at = now - 300000,
+        budget = { max_minutes = 20, max_tokens = 18000 },
+        touches = { read = { "docs/agentkaban/rune-ui.md" }, write = { "docs/agentkaban/rune-ui.md" } },
+    },
+    {
+        id = "T-2",
+        title = "Confirm the release checklist wording",
+        status = "waiting_lead",
+        priority = 0,
+        agent = "explore",
+        attempt = 1,
+        risk = "normal",
+        isolation = "shared",
+        autonomy = "assume",
+        description = "Check that the checklist matches the shipped Rune panel and ask the lead about the restart note.",
+        goal = "Keep the release checklist accurate and explicit about restarting Rune.",
+        depends_on = {},
+        session = "ses_preview_release_scout",
+        waiting_reason = "question",
+        question = {
+            text = "Should the checklist call out restarting Rune before or after the install step?",
+            options = { "After install", "Before install", "Both" },
+            recommended = "After install",
+        },
+        created_at = now - 540000,
+        updated_at = now - 120000,
+        budget = { max_minutes = 10 },
+        touches = { read = { "scripts/install.mjs" }, write = {} },
+    },
+    {
+        id = "T-3",
+        title = "Capture screenshots of the split, stacked and all views",
+        status = "done",
+        priority = 2,
+        agent = "general",
+        attempt = 1,
+        risk = "normal",
+        isolation = "shared",
+        autonomy = "assume",
+        description = "Run the headless preview harness and keep the three screenshots with the release note.",
+        goal = "Produce split, stacked and all-mode screenshots from the fixture data.",
+        depends_on = {},
+        created_at = now - 480000,
+        updated_at = now - 360000,
+        started_at = now - 420000,
+        ended_at = now - 360000,
+        budget = { max_minutes = 15 },
+        touches = { read = { "scripts/preview-rune-panel.mjs" }, write = { "out/rune-panel-all.png" } },
+        result = {
+            digest = "Captured split, stacked and all-mode previews from the multi-board fixture.",
+            summary = "All three previews ran without a server and the trees contained the five kanban lanes.",
+            verification = {
+                { check = "node scripts/preview-rune-panel.mjs", ok = true },
+            },
+            assumptions = {},
+            followups = {},
+        },
+    },
+    {
+        id = "T-4",
+        title = "Link the release notes from the README",
+        status = "ready",
+        priority = 1,
+        agent = "general",
+        attempt = 1,
+        risk = "normal",
+        isolation = "shared",
+        autonomy = "assume",
+        description = "Add a short pointer from the README to the new release note once it is published.",
+        goal = "Make the release note discoverable from the README.",
+        depends_on = { "T-1" },
+        created_at = now - 420000,
+        updated_at = now - 300000,
+        budget = { max_minutes = 10 },
+        touches = { read = { "README.md" }, write = { "README.md" } },
+    },
+}
+
+local releaseEvents = {
+    { seq = 1, at = now - 600000, type = "task.created", actor = "lead", task = "T-1", text = "delegated T-1 Publish the native panel release notes" },
+    { seq = 2, at = now - 240000, type = "task.progress", actor = "worker", task = "T-1", text = "T-1 60% draft: writing the all-sessions section" },
+    { seq = 3, at = now - 120000, type = "task.question", actor = "worker", task = "T-2", text = "T-2 asks where the restart note belongs" },
+    { seq = 4, at = now - 360000, type = "task.result", actor = "worker", task = "T-3", text = "T-3 done: three screenshots captured" },
+}
+
+-- Archived boards stay in the summary payload but not in the all-sessions body.
+local archivedBoard = {
+    id = "ses_preview_archived",
+    directory = "C:/Users/daved/AgentKaban",
+    project = "Old experiments",
+    status = "archived",
+    preset = "strict",
+    running = 0,
+    waitingLead = 0,
+    pending = 0,
+    done = 3,
+    failed = 0,
+    pausedReason = "",
+    budget = { tokens = 0, cost_usd = 0 },
+    agents = agents,
+}
+
+local allDetails = {
+    { board = board, tasks = tasks, events = events, agents = agents },
+    { board = releaseBoard, tasks = releaseTasks, events = releaseEvents, agents = agents },
+}
+
 return {
     width = previewWidth,
+    mode = previewMode,
     board = board,
+    boards = { board, releaseBoard, archivedBoard },
     tasks = tasks,
     events = events,
     agents = agents,
+    allDetails = allDetails,
+    allFailures = 0,
     selectedTaskID = "T-2",
 }
