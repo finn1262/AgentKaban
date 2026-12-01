@@ -365,12 +365,15 @@ describe("worker mutations", () => {
     expect(input.result.changes[0].op).toBe("add")
   })
 
-  it("ask bounds options to two through five", () => {
+  it("ask bounds options to two through five and caps its text", () => {
     const root = asDict(askInput)
     expect(required(root)).toEqual(["question"])
+    expect(props(root).question.maxLength).toBe(4000)
     expect(props(root).options.minItems).toBe(2)
     expect(props(root).options.maxItems).toBe(5)
+    expect(props(root).options.items.maxLength).toBe(4000)
     expect(props(root).recommended.type).toBe("string")
+    expect(props(root).recommended.maxLength).toBe(4000)
   })
 
   it("block requires a reason and caps evidence without a dead dependency option", () => {
