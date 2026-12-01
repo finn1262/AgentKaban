@@ -1,6 +1,7 @@
 --!strict
--- Sample board for the headless Rune panel preview. This file is copied into a
--- temporary plugin folder by scripts/preview-rune-panel.mjs; it is not shipped.
+-- Sample boards for the headless Rune panel preview. This file is copied into
+-- a temporary plugin folder by scripts/preview-rune-panel.mjs; it is not shipped.
+-- The width and mode lines are placeholders the harness replaces per run.
 local previewWidth = 1000
 local previewMode = "session"
 
@@ -38,9 +39,9 @@ local board = {
     preset = "balanced",
     running = 1,
     waitingLead = 1,
-    pending = 1,
+    pending = 2,
     done = 1,
-    failed = 1,
+    failed = 2,
     pausedReason = "",
     budget = { tokens = 48210, cost_usd = 0.42 },
     agents = agents,

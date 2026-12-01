@@ -15,7 +15,7 @@
 -- the live state first, and the long brief text later.
 
 local ui = require("@opencode/ui")
-local kanban = require("@self/kanban")
+local kanban = require("./kanban")
 
 local view = {}
 

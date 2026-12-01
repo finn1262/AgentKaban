@@ -2,11 +2,13 @@
 /**
  * Headless preview harness for the AgentKaban Rune panel.
  *
- * Copies rune/view.luau plus the sample fixture in scripts/rune-preview into a
- * temporary Rune plugin, opens the panel in the session scene, and writes:
+ * Copies rune/view.luau, rune/kanban.luau and the sample fixture in
+ * scripts/rune-preview into a temporary Rune plugin, opens the panel in the
+ * session scene, and writes:
  *
- *   out/rune-panel-split.png    1000px panel, split body
- *   out/rune-panel-stacked.png  620px panel, stacked body
+ *   out/rune-panel-split.png    1000px panel, session mode, split body
+ *   out/rune-panel-stacked.png  620px panel, session mode, stacked body
+ *   out/rune-panel-all.png      wide panel, all-sessions kanban body
  *   out/rune-panel-*.json       the matching element trees
  *
  * No OpenCode server is needed. The preview plugin supplies its own env.
@@ -22,8 +24,12 @@ const root = resolve(here, "..")
 const outDir = join(root, "out")
 const previewDir = join(here, "rune-preview")
 const viewFile = join(root, "rune", "view.luau")
+const kanbanFile = join(root, "rune", "kanban.luau")
 const initFile = join(previewDir, "init.luau")
 const dataFile = join(previewDir, "data.luau")
+
+const WIDTH_PLACEHOLDER = "local previewWidth = 1000"
+const MODE_PLACEHOLDER = 'local previewMode = "session"'
 
 const fail = (message) => {
   console.error("preview-rune-panel: " + message)
@@ -43,7 +49,7 @@ const findDesktop = () => {
   return undefined
 }
 
-for (const file of [viewFile, initFile, dataFile]) {
+for (const file of [viewFile, kanbanFile, initFile, dataFile]) {
   if (!existsSync(file)) fail("missing " + file)
 }
 
@@ -68,6 +74,26 @@ if (process.platform === "win32") {
   childEnv.XDG_STATE_HOME = join(appData, "state")
 }
 const dataTemplate = readFileSync(dataFile, "utf8")
+const viewSource = readFileSync(viewFile, "utf8")
+
+// Rune's --plugin-dir loader only resolves @self from init.luau; a sibling
+// module inside view.luau has to use a relative require in the temp copy. Keep
+// the shipped view untouched and rewrite only this preview copy; accept either
+// spelling so the harness works while the view module is being integrated.
+const KANBAN_SELF_REQUIRE = 'require("@self/kanban")'
+const KANBAN_RELATIVE_REQUIRE = 'require("./kanban")'
+let previewViewSource = viewSource
+if (viewSource.includes(KANBAN_SELF_REQUIRE)) {
+  previewViewSource = viewSource.replace(KANBAN_SELF_REQUIRE, KANBAN_RELATIVE_REQUIRE)
+} else if (!viewSource.includes(KANBAN_RELATIVE_REQUIRE)) {
+  fail("rune/view.luau does not require kanban")
+}
+
+for (const placeholder of [WIDTH_PLACEHOLDER, MODE_PLACEHOLDER]) {
+  if (!dataTemplate.includes(placeholder)) {
+    fail("data.luau is missing the placeholder " + JSON.stringify(placeholder))
+  }
+}
 
 const cleanup = () => {
   if (process.env.KEEP === "1") {
@@ -78,7 +104,8 @@ const cleanup = () => {
 }
 
 try {
-  copyFileSync(viewFile, join(pluginDir, "view.luau"))
+  writeFileSync(join(pluginDir, "view.luau"), previewViewSource, "utf8")
+  copyFileSync(kanbanFile, join(pluginDir, "kanban.luau"))
   copyFileSync(initFile, join(pluginDir, "init.luau"))
   writeFileSync(
     join(pluginDir, "plugin.toml"),
@@ -103,15 +130,16 @@ try {
     "utf8",
   )
 
-  const run = ({ name, width, size }) => {
-    if (!dataTemplate.includes("local previewWidth = 1000")) {
-      fail("data.luau is missing the previewWidth placeholder line")
-    }
-    writeFileSync(
-      join(pluginDir, "data.luau"),
-      dataTemplate.replace("local previewWidth = 1000", "local previewWidth = " + width),
-      "utf8",
-    )
+  const expectInTree = (text, name, needle) => {
+    if (!text.includes(needle)) fail(name + ": tree does not contain " + JSON.stringify(needle))
+  }
+
+  const run = ({ name, width, mode, size }) => {
+    const source = dataTemplate
+      .replace(WIDTH_PLACEHOLDER, "local previewWidth = " + width)
+      .replace(MODE_PLACEHOLDER, 'local previewMode = "' + mode + '"')
+    writeFileSync(join(pluginDir, "data.luau"), source, "utf8")
+
     const png = join(outDir, "rune-panel-" + name + ".png")
     const tree = join(outDir, "rune-panel-" + name + ".json")
     const result = spawnSync(
@@ -144,10 +172,27 @@ try {
     const bytes = statSync(png).size
     if (bytes < 40 * 1024) fail(name + ": screenshot is only " + bytes + " bytes")
     if (!existsSync(tree)) fail(name + ": no tree at " + tree)
+
     const text = readFileSync(tree, "utf8")
-    for (const needle of ["Doing now", "Tightening the header", name === "split" ? "split-body" : "stacked-body"]) {
-      if (!text.includes(needle)) fail(name + ": tree does not contain " + JSON.stringify(needle))
+    if (name === "all") {
+      for (const needle of ["kanban-all", "All sessions"]) expectInTree(text, name, needle)
+      for (const lane of ["waiting_lead", "running", "queued", "done", "failed"]) {
+        expectInTree(text, name, "column-" + lane)
+      }
+      for (const card of [
+        "kanban-ses_preview_release-T-1",
+        "kanban-ses_preview_release-T-2",
+        "kanban-ses_preview_release-T-3",
+      ]) {
+        expectInTree(text, name, card)
+      }
+    } else {
+      const body = name === "split" ? "split-body" : "stacked-body"
+      for (const needle of ["Doing now", "Tightening the header", body]) {
+        expectInTree(text, name, needle)
+      }
     }
+
     const widthMatch = text.match(/"path": "[^"]*side-column"[\s\S]{0,200}?"rect": \[\s*[\d.]+,\s*[\d.]+,\s*([\d.]+)/)
     const actualWidth = widthMatch ? Number(widthMatch[1]) : undefined
     if (actualWidth === undefined) fail(name + ": could not read the side-panel width from the tree")
@@ -157,12 +202,16 @@ try {
     if (name === "stacked" && (actualWidth < 520 || actualWidth > 720)) {
       fail(name + ": side panel is " + actualWidth + "px, expected about 620px")
     }
-    console.log(name + ": " + actualWidth + "px panel, " + png + " (" + Math.round(bytes / 1024) + " KB)")
+    if (name === "all" && (actualWidth < 1000 || actualWidth > 1320)) {
+      fail(name + ": side panel is " + actualWidth + "px, expected about 1200px")
+    }
+    console.log(name + " (" + mode + "): " + actualWidth + "px panel, " + png + " (" + Math.round(bytes / 1024) + " KB)")
     console.log(name + ": " + tree)
   }
 
-  run({ name: "split", width: 1024, size: "1424x900" })
-  run({ name: "stacked", width: 700, size: "1200x900" })
+  run({ name: "split", width: 1024, mode: "session", size: "1424x900" })
+  run({ name: "stacked", width: 700, mode: "session", size: "1200x900" })
+  run({ name: "all", width: 1200, mode: "all", size: "1600x950" })
 } finally {
   cleanup()
 }
