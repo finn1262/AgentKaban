@@ -4,7 +4,14 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { KabanManager } from "../src/engine/manager"
 import { createVerifierRunner } from "../src/engine/verifier"
-import type { AgentCatalog, AgentDescriptor, CommandResult, SessionHost } from "../src/core/ports"
+import type {
+  AgentCatalog,
+  AgentDescriptor,
+  CommandResult,
+  SessionHost,
+  WorktreeHandle,
+  WorktreeHost,
+} from "../src/core/ports"
 import type { Result } from "../src/core/types"
 
 const LEAD = "lead-session"
@@ -58,6 +65,33 @@ class FakeClock {
   }
 }
 
+class FakeWorktrees implements WorktreeHost {
+  readonly created: { directory: string; name: string; source?: string }[] = []
+  readonly removed: { directory: string; force: boolean }[] = []
+  readonly failures = new Set<string>()
+
+  async create(input: {
+    projectID?: string
+    directory: string
+    name: string
+    source?: string
+  }): Promise<WorktreeHandle> {
+    this.created.push({
+      directory: input.directory,
+      name: input.name,
+      ...(input.source === undefined ? {} : { source: input.source }),
+    })
+    const directory = input.directory
+    return {
+      directory,
+      remove: async (force = false) => {
+        if (this.failures.has(directory)) throw new Error("worktree is busy")
+        this.removed.push({ directory, force })
+      },
+    }
+  }
+}
+
 const result = (digest: string): Result => ({
   digest,
   summary: digest + " summary",
@@ -83,7 +117,12 @@ afterEach(async () => {
 })
 
 async function setup(
-  options: { verifier?: () => Promise<CommandResult>; clock?: FakeClock; agents?: AgentCatalog } = {},
+  options: {
+    verifier?: () => Promise<CommandResult>
+    clock?: FakeClock
+    agents?: AgentCatalog
+    worktrees?: WorktreeHost
+  } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agentkaban-manager-"))
   roots.push(root)
@@ -98,9 +137,10 @@ async function setup(
     verifier,
     clock,
     ...(options.agents ? { agents: options.agents } : {}),
+    ...(options.worktrees ? { worktrees: options.worktrees } : {}),
   })
   await manager.start()
-  return { root, manager, sessions, clock }
+  return { root, manager, sessions, clock, worktrees: options.worktrees }
 }
 
 describe("KabanManager", () => {
@@ -435,5 +475,147 @@ describe("KabanManager", () => {
     expect(board.tasks[0].status).toBe("waiting_lead")
     expect(board.tasks[0].waiting_reason).toBe("lease_expired")
     await manager.dispose()
+  })
+
+  it("removes the task worktree on done and never removes it twice on dispose", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [{ title: "Worktree", goal: "Do the work", review: "none", isolation: "worktree" }],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    expect(worktrees.created).toHaveLength(1)
+    expect(worktrees.created[0].directory).toContain(".worktrees")
+
+    const completed = await manager.done(sessions.created[0].id, { result: result("worktree done") })
+    expect(completed.ok).toBe(true)
+    expect(worktrees.removed).toEqual([{ directory: worktrees.created[0].directory, force: false }])
+
+    await manager.dispose()
+    expect(worktrees.removed).toHaveLength(1)
+  })
+
+  it("removes the task worktree on cancel after interrupting the worker", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [{ title: "Cancel me", goal: "Do the work", review: "none", isolation: "worktree" }],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    const worker = sessions.created[0].id
+
+    const cancelled = await manager.cancel(LEAD, { task: "T-1" })
+    expect(cancelled.ok).toBe(true)
+    expect(sessions.interrupted).toEqual([worker])
+    expect(worktrees.removed).toEqual([{ directory: worktrees.created[0].directory, force: false }])
+  })
+
+  it("keeps a waiting_lead worktree and reuses it on retry", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [
+        { title: "Warm retry", goal: "Do it", review: "none", isolation: "worktree", autonomy: "ask" },
+      ],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    await manager.ask(sessions.created[0].id, { question: "Which way?", options: ["left", "right"] })
+    expect(worktrees.removed).toHaveLength(0)
+
+    const retried = await manager.retry(LEAD, { task: "T-1", note: "use left" })
+    expect(retried.ok).toBe(true)
+    await waitFor(() => sessions.prompts.length === 2)
+    expect(worktrees.created).toHaveLength(1)
+    expect(worktrees.removed).toHaveLength(0)
+  })
+
+  it("creates a fresh worktree when retrying after the old checkout was removed", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [{ title: "Cold retry", goal: "Do it", review: "none", isolation: "worktree" }],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    await manager.cancel(LEAD, { task: "T-1" })
+    expect(worktrees.removed).toHaveLength(1)
+
+    const retried = await manager.retry(LEAD, { task: "T-1" })
+    expect(retried.ok).toBe(true)
+    await waitFor(() => sessions.prompts.length === 2)
+    expect(worktrees.created).toHaveLength(2)
+    expect(worktrees.created[1].directory).not.toBe(worktrees.created[0].directory)
+  })
+
+  it("retries a failed worktree removal during the retention sweep", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions, clock } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [{ title: "Sweep", goal: "Do it", review: "none", isolation: "worktree" }],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    worktrees.failures.add(worktrees.created[0].directory)
+
+    const completed = await manager.done(sessions.created[0].id, { result: result("done anyway") })
+    expect(completed.ok).toBe(true)
+    expect(worktrees.removed).toHaveLength(0)
+
+    // Before the retry backoff the sweep leaves the checkout alone.
+    clock.advance(30_000)
+    await (manager as unknown as { tick(): Promise<void> }).tick()
+    expect(worktrees.removed).toHaveLength(0)
+
+    worktrees.failures.delete(worktrees.created[0].directory)
+    clock.advance(31_000)
+    await (manager as unknown as { tick(): Promise<void> }).tick()
+    expect(worktrees.removed).toEqual([{ directory: worktrees.created[0].directory, force: false }])
+  })
+
+  it("does not fail done when the worktree removal fails", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [{ title: "Busy", goal: "Do it", review: "none", isolation: "worktree" }],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    worktrees.failures.add(worktrees.created[0].directory)
+
+    const completed = await manager.done(sessions.created[0].id, { result: result("done anyway") })
+    expect(completed.ok).toBe(true)
+    expect(completed.task?.status).toBe("done")
+    expect(worktrees.removed).toHaveLength(0)
+    const board = await manager.boardView(LEAD)
+    expect(board.events.some((event) => event.text.includes("worktree cleanup failed"))).toBe(true)
+  })
+
+  it("removes every worktree when the board is archived via leadGone", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [
+        { title: "One", goal: "Do one", review: "none", isolation: "worktree", touches: { write: ["src/a/**"] } },
+        { title: "Two", goal: "Do two", review: "none", isolation: "worktree", touches: { write: ["src/b/**"] } },
+      ],
+    })
+    await waitFor(() => sessions.prompts.length === 2)
+    expect(worktrees.created).toHaveLength(2)
+
+    await manager.leadGone(LEAD)
+    expect((await manager.boardView(LEAD)).board.status).toBe("archived")
+    expect(sessions.interrupted).toHaveLength(2)
+    expect(worktrees.removed.map((entry) => entry.directory).sort()).toEqual(
+      worktrees.created.map((entry) => entry.directory).sort(),
+    )
+  })
+
+  it("removes every tracked worktree when the manager is disposed", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [{ title: "Teardown", goal: "Do it", review: "none", isolation: "worktree" }],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    await manager.dispose()
+    expect(sessions.interrupted).toEqual([sessions.created[0].id])
+    expect(worktrees.removed).toEqual([{ directory: worktrees.created[0].directory, force: false }])
   })
 })

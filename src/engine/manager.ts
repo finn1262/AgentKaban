@@ -65,6 +65,10 @@ const DEFAULT_STATUS_PAGE = 20
 const DEFAULT_LOG_LINES = 40
 const REVIEW_TIMEOUT_MS = 120_000
 const REVIEW_POLL_MS = 2_000
+/** Terminal task worktrees kept for a retry are swept after this idle window. */
+const WORKTREE_RETENTION_MS = 24 * 60 * 60_000
+/** A failed removal is retried by the sweep after this short backoff. */
+const WORKTREE_REMOVE_RETRY_MS = 60_000
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 const clean = (value: string | undefined): string => (value ?? "").replace(/\s+/g, " ").trim()
@@ -87,6 +91,10 @@ export interface KabanManagerOptions {
 interface WorktreeEntry {
   directory: string
   handle: WorktreeHandle
+  /** Set while a remove() call is in flight so the same worktree is never removed twice. */
+  removing?: boolean
+  /** When remove() last failed; the retention sweep retries after a short backoff. */
+  remove_failed_at?: number
 }
 
 interface Runtime {
@@ -614,6 +622,13 @@ export class KabanManager implements KabanManagerApi {
     this.timer = undefined
     this.notifier.dispose()
     for (const runtime of this.runtimes.values()) {
+      // Stop live workers before closing so no checkout disappears under a session.
+      for (const task of Object.values(runtime.store.state.tasks)) {
+        if (task.status !== "running" || !task.session) continue
+        await this.sessions.interrupt({ sessionID: task.session }).catch(() => undefined)
+      }
+      // Closing the board drops every checkout it still tracks.
+      await this.removeAllWorktrees(runtime, "dispose")
       await runtime.store.close().catch(() => undefined)
     }
     this.runtimes.clear()
@@ -622,6 +637,7 @@ export class KabanManager implements KabanManagerApi {
   private async tick(): Promise<void> {
     if (this.disposed) return
     for (const runtime of [...this.runtimes.values()]) {
+      await this.sweepWorktrees(runtime)
       const board = runtime.store.state
       if (!isActive(board)) continue
       for (const task of expired(board, this.now())) {
@@ -714,6 +730,70 @@ export class KabanManager implements KabanManagerApi {
     const entry: WorktreeEntry = { directory: handle.directory, handle }
     runtime.worktrees.set(task.id, entry)
     return { directory: entry.directory, worktree: entry }
+  }
+
+  /**
+   * Remove one tracked worktree. The entry is marked while the host call runs so a
+   * concurrent transition or sweep never issues a second remove for the same
+   * directory. Failures are recorded as a note and leave the entry tracked so a
+   * later sweep can retry; they never escape into a task transition.
+   */
+  private async removeWorktree(
+    runtime: Runtime,
+    taskID: string,
+    reason: "done" | "cancelled" | "retention" | "archive" | "dispose",
+  ): Promise<boolean> {
+    const entry = runtime.worktrees.get(taskID)
+    if (!entry || entry.removing) return false
+    entry.removing = true
+    try {
+      await entry.handle.remove()
+      runtime.worktrees.delete(taskID)
+      return true
+    } catch (error) {
+      entry.removing = false
+      entry.remove_failed_at = this.now()
+      const task = runtime.store.state.tasks[taskID]
+      await this.appendNote(
+        runtime,
+        task,
+        "worktree cleanup failed for " + taskID + " (" + reason + "): " + messageOf(error),
+        "error",
+      ).catch(() => undefined)
+      return false
+    }
+  }
+
+  private async removeAllWorktrees(
+    runtime: Runtime,
+    reason: "archive" | "dispose",
+  ): Promise<void> {
+    for (const taskID of [...runtime.worktrees.keys()]) {
+      await this.removeWorktree(runtime, taskID, reason)
+    }
+  }
+
+  /**
+   * Retention sweep for worktrees that outlive their task: terminal tasks older
+   * than WORKTREE_RETENTION_MS (failed worktrees are kept that long for a retry)
+   * plus prompt retries of removals that failed earlier. Running and waiting
+   * tasks are never swept because a worker session may still use their checkout.
+   */
+  private async sweepWorktrees(runtime: Runtime): Promise<void> {
+    const board = runtime.store.state
+    const now = this.now()
+    for (const [taskID, entry] of [...runtime.worktrees]) {
+      if (entry.removing) continue
+      const task = board.tasks[taskID]
+      if (task) {
+        if (!isTerminal(task.status)) continue
+        const ended = task.ended_at ?? task.updated_at
+        const retryRemoval =
+          entry.remove_failed_at !== undefined && now - entry.remove_failed_at >= WORKTREE_REMOVE_RETRY_MS
+        if (!retryRemoval && now - ended < WORKTREE_RETENTION_MS) continue
+      }
+      await this.removeWorktree(runtime, taskID, "retention")
+    }
   }
 
   private async dispatch(runtime: Runtime, task: Task): Promise<void> {
@@ -1299,6 +1379,8 @@ export class KabanManager implements KabanManagerApi {
         await this.appendStatus(runtime, current, "cancelled", "lead")
         runtime.locks.remove(id)
         if (current.session) this.bindings.delete(current.session)
+        // Cancelling may discard uncommitted work, so the checkout is disposable.
+        await this.removeWorktree(runtime, id, "cancelled")
         cancelled.push(id)
       }
       void this.schedule(sessionID).catch(() => undefined)
@@ -1471,6 +1553,8 @@ export class KabanManager implements KabanManagerApi {
       })
       runtime.locks.remove(task.id)
       this.bindings.delete(sessionID)
+      // The worker has submitted its result; its checkout is no longer needed.
+      await this.removeWorktree(runtime, task.id, "done")
       const verified = verification ? " verified " + verification.checks.filter((item) => item.ok).length + "/" + verification.checks.length : ""
       this.notify(runtime.store.boardID, "done " + task.id + " '" + task.title + "' digest: " + clean(input.result.digest) + verified, "deferred")
       void this.schedule(runtime.store.boardID).catch(() => undefined)
@@ -1754,20 +1838,23 @@ export class KabanManager implements KabanManagerApi {
   async leadGone(sessionID: string): Promise<void> {
     const runtime = this.runtimes.get(sessionID)
     if (!runtime) return
-    const board = runtime.store.state
-    if (board.status !== "archived") {
+    // Stop every live worker before its checkout disappears.
+    for (const task of Object.values(runtime.store.state.tasks)) {
+      if (task.status !== "running") continue
+      if (task.session) await this.sessions.interrupt({ sessionID: task.session }).catch(() => undefined)
+      await this.appendStatus(runtime, task, "cancelled", "engine")
+      runtime.locks.remove(task.id)
+      if (task.session) this.bindings.delete(task.session)
+    }
+    if (runtime.store.state.status !== "archived") {
       await this.emit(runtime, {
         type: "board.status",
         actor: "system",
         data: { status: "archived", reason: "lead session ended" },
       })
     }
-    for (const task of Object.values(runtime.store.state.tasks)) {
-      if (task.status !== "running") continue
-      if (task.session) await this.sessions.interrupt({ sessionID: task.session }).catch(() => undefined)
-      await this.appendStatus(runtime, task, "cancelled", "engine")
-      runtime.locks.remove(task.id)
-    }
+    // Archiving ends the board lifecycle: no checkout outlives it.
+    await this.removeAllWorktrees(runtime, "archive")
   }
 }
 
