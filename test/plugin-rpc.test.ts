@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { describe, expect, it, vi } from "vitest"
-import { AgentKabanRpc } from "../src/rpc"
+import { AgentKabanRpc, type BoardSummaryView } from "../src/rpc"
 import { registerAgentKabanRpc } from "../src/plugin/rpc"
 import type { KabanManagerApi } from "../src/engine/manager-types"
 
@@ -17,7 +17,7 @@ function callContext() {
 }
 type CallContext = ReturnType<typeof callContext>
 
-const summary = {
+const summary: BoardSummaryView = {
   id: "ses_board",
   directory: "C:\\repo",
   project: "repo",
@@ -35,6 +35,8 @@ const summary = {
   eventCount: 12,
   // The real manager leaves optional keys undefined; the adapter must strip them.
   pausedReason: undefined,
+  readOnly: undefined,
+  ownerPid: undefined,
 }
 
 const task = {
@@ -165,6 +167,39 @@ describe("registerAgentKabanRpc", () => {
     expect(result.boards).toHaveLength(1)
     expect(result.boards[0]).not.toHaveProperty("pausedReason")
     expect(result.boards[0].id).toBe("ses_board")
+  })
+
+  it("exposes optional readOnly and ownerPid fields on board summaries", async () => {
+    const { handlers, raw } = await registered()
+    const schema = AgentKabanRpc.methods.boards as unknown as {
+      output: {
+        properties: {
+          boards: { items: { properties: Record<string, unknown>; required: string[] } }
+        }
+      }
+    }
+    const item = schema.output.properties.boards.items
+
+    expect(item.properties.readOnly).toEqual({ type: "boolean" })
+    expect(item.properties.ownerPid).toEqual({ type: "number" })
+    expect(item.required).toEqual([
+      "id",
+      "directory",
+      "project",
+      "status",
+      "preset",
+      "counts",
+      "running",
+      "waitingLead",
+      "createdAt",
+      "updatedAt",
+    ])
+
+    raw.boards.mockResolvedValueOnce([{ ...summary, readOnly: true, ownerPid: 4242 }])
+    const result = (await handlers.boards({ directory: "C:\\repo" }, callContext())) as {
+      boards: Record<string, unknown>[]
+    }
+    expect(result.boards[0]).toMatchObject({ readOnly: true, ownerPid: 4242 })
   })
 
   it("maps board and task reads", async () => {

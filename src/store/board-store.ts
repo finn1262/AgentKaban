@@ -234,6 +234,27 @@ function parseLockRecord(text: string): LockRecord | undefined {
   }
 }
 
+/** Owner recorded in a board.lock file. Kept minimal and read-only. */
+export interface BoardLockOwner {
+  pid: number
+  acquired_at: number
+}
+
+/**
+ * Read the advisory board lock without creating or changing it. Used by readers in
+ * another process/window so they can report an owner instead of opening the board.
+ */
+export async function readBoardLockOwner(lockFile: string): Promise<BoardLockOwner | undefined> {
+  let text: string
+  try {
+    text = await readFile(lockFile, "utf8")
+  } catch {
+    return undefined
+  }
+  const record = parseLockRecord(text)
+  return record ? { pid: record.pid, acquired_at: record.acquired_at } : undefined
+}
+
 function buildEvent(input: EventInput, seq: number, at: number): KabanEvent {
   return { ...input, seq, at } as unknown as KabanEvent
 }

@@ -396,12 +396,28 @@ rpcAnswer, rpcRetry, rpcCancel, rpcHalt, rpcResume, rpcSetPreset, summary,
 sessionIdle, leadIdle, compactionDigest, onChanged`.
 No other module should implement orchestration.
 
+
 - Worktree lifecycle: `done` and `cancelled` remove the task checkout after the
   transition. `failed` and `waiting_lead` keep it for a retry; a retry reuses the
   live checkout or creates a fresh one when it is gone. Archive/`leadGone` and
   `dispose` interrupt live workers and remove every checkout for the board. The tick
   sweep retries failed removals after a short backoff and drops terminal checkouts
   older than 24h. Removal failures are board notes; they never fail a transition.
+
+
+### Multi-window and read-only boards
+
+- Discovery reads `snapshot.json` before opening a board. A board whose snapshot says
+  `status: "archived"` is never opened or locked at startup.
+- When another process holds `board.lock`, or the board is archived, `boards()` exposes a
+  snapshot-only summary with optional `readOnly: true` and `ownerPid`. No lock is taken.
+- `boardView()` falls back to the snapshot when no runtime is loaded: `config`, `tasks` and
+  `critical_path` come from the snapshot, `events` and `locks` are empty, and
+  `board.readOnly` is true. `taskView()` serves the snapshot task with no events; `events()`
+  returns an empty page. Mutating actions fail with a read-only error because no lock is held.
+- Snapshot views can lag the owning process by up to the last snapshot interval. They are
+  informational; the owning process remains the only writer.
+
 
 ### Plugin entry
 

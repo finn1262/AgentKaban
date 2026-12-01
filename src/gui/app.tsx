@@ -80,6 +80,11 @@ export function App(props: AppProps) {
     if (!board) return "No board selected."
     if (board.status === "paused") return corrupt() ? "This board is corrupt and paused." : pausedReason() || "This board is paused."
     if (board.status === "archived") return "This board is archived."
+    if (board.readOnly) {
+      return board.ownerPid
+        ? "This board is open in another AgentKaban window (process " + board.ownerPid + ")."
+        : "This board is read-only."
+    }
     return ""
   })
   const budgetPercent = createMemo(() => {

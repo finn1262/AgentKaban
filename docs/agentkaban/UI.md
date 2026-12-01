@@ -428,6 +428,9 @@ off, then the live region is enabled. Page with the `events` RPC cursor; keep at
   `changed` event.
 - `BoardDetailView`, `BoardSummaryView` and `EventView` are defined in `src/rpc.ts`.
   The UI uses `board.tasks`, `board.events`, `board.locks` and `critical_path` as-is.
+- A board summary may be snapshot-only (`readOnly: true`, with optional `ownerPid`). Archived
+  or locked boards still render their tasks, but events and locks are empty and mutating
+  actions must stay disabled; the drawer shows the read-only reason.
 - The event stream has no priority field in the RPC shape. Derive immediacy from event
   type/status (waiting_lead, failed, board paused, question/ask note) or expose a
   manager-side kind later; do not change the fixed RPC here.

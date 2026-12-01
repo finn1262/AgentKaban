@@ -5,7 +5,8 @@ import { describeEvent, type KabanEvent } from "../core/events"
 import { normalizeConfig, presetPatch } from "../core/config"
 import { normalizeTaskRef, resolveTaskRef } from "../core/ids"
 import { confinePath } from "../core/paths"
-import { BoardStore, type EventInput } from "../store/board-store"
+import { BoardStore, readBoardLockOwner, type EventInput } from "../store/board-store"
+import { readSnapshot } from "../store/snapshot"
 import { compileBrief } from "./brief"
 import { creationAllowed, dispatchAllowed, estimateTaskTokens } from "./budget"
 import { IdempotencyCache } from "./idempotency"
@@ -119,6 +120,13 @@ interface Runtime {
   findings: string[]
 }
 
+/** A board known only from its snapshot, without acquiring its lock. */
+interface ReadOnlyBoard {
+  board: Board
+  reason: string
+  ownerPid?: number
+}
+
 interface Binding {
   boardID: string
   taskID: string
@@ -160,10 +168,9 @@ function statsOf(board: Board): AwaitResult["stats"] {
   }
 }
 
-function summaryOf(runtime: Runtime): BoardSummaryView {
-  const board = runtime.store.state
+function summaryOf(board: Board): BoardSummaryView {
   const counts = countsOf(board)
-  return {
+  const summary: BoardSummaryView = {
     id: board.id,
     directory: board.directory,
     project: board.directory.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? board.directory,
@@ -182,6 +189,16 @@ function summaryOf(runtime: Runtime): BoardSummaryView {
     pausedReason: board.paused_reason,
     archivedAt: board.archived_at,
   }
+  // Archived boards are never writable, even when this process happens to hold the lock.
+  if (board.status === "archived") summary.readOnly = true
+  return summary
+}
+
+function readOnlySummary(board: ReadOnlyBoard): BoardSummaryView {
+  const summary = summaryOf(board.board)
+  summary.readOnly = true
+  if (board.ownerPid !== undefined) summary.ownerPid = board.ownerPid
+  return summary
 }
 
 function eventView(event: KabanEvent): EventView {
@@ -248,6 +265,10 @@ export class KabanManager implements KabanManagerApi {
   private readonly clock: Clock
   private readonly runtimes = new Map<string, Runtime>()
   private readonly opening = new Map<string, Promise<Runtime>>()
+  /** Board id -> project directory used by snapshot-only reads when no runtime exists. */
+  private readonly boardDirectories = new Map<string, string>()
+  /** Boards this process cannot open (archived or locked elsewhere); never holds their lock. */
+  private readonly readOnlyBoards = new Map<string, ReadOnlyBoard>()
   private readonly bindings = new Map<string, Binding>()
   private readonly idempotency: IdempotencyCache
   private readonly inflight = new Map<string, Promise<unknown>>()
@@ -397,9 +418,18 @@ export class KabanManager implements KabanManagerApi {
     await this.emit(runtime, input)
   }
 
+  private readOnlyError(boardID: string): Error | undefined {
+    const board = this.readOnlyBoards.get(boardID)
+    if (!board) return undefined
+    const owner = board.ownerPid === undefined ? "" : " (process " + board.ownerPid + ")"
+    return new Error(
+      "board " + boardID + " is read-only: " + board.reason + owner + "; actions are rejected in this window",
+    )
+  }
+
   private runtime(boardID: string): Runtime {
     const runtime = this.runtimes.get(boardID)
-    if (!runtime) throw new Error("no AgentKaban board for this session; call kaban_delegate first")
+    if (!runtime) throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
     return runtime
   }
 
@@ -467,7 +497,18 @@ export class KabanManager implements KabanManagerApi {
 
   private requireLead(sessionID: string): Runtime {
     const runtime = this.runtimes.get(sessionID)
-    if (!runtime) throw new Error("this session does not own an AgentKaban board; the lead must call kaban_delegate")
+    if (!runtime) {
+      throw this.readOnlyError(sessionID) ?? new Error("this session does not own an AgentKaban board; the lead must call kaban_delegate")
+    }
+    return runtime
+  }
+
+  /** Mutating lead actions must reject archived boards, even when this process owns the lock. */
+  private requireWritableLead(sessionID: string): Runtime {
+    const runtime = this.requireLead(sessionID)
+    if (runtime.store.state.status === "archived") {
+      throw new Error("board " + sessionID + " is archived and read-only; actions are rejected in this window")
+    }
     return runtime
   }
 
@@ -559,8 +600,10 @@ export class KabanManager implements KabanManagerApi {
     if (opening) return opening
     const promise = (async () => {
       const directory = directoryOverride ?? (await this.resolveDirectory(boardID))
+      this.boardDirectories.set(boardID, directory)
       const store = new BoardStore({ boardID, directory })
       const result = await store.open()
+      this.readOnlyBoards.delete(boardID)
       const runtime: Runtime = {
         store,
         locks: new LockTable(),
@@ -601,6 +644,70 @@ export class KabanManager implements KabanManagerApi {
     if (typeof handle.unref === "function") handle.unref()
   }
 
+  /** Read a board snapshot and lock owner without opening the store or taking a lock. */
+  private async inspectSnapshot(directory: string, boardID: string): Promise<ReadOnlyBoard | undefined> {
+    if (
+      !boardID ||
+      boardID === "." ||
+      boardID === ".." ||
+      boardID.endsWith(".") ||
+      /[\\/:]/.test(boardID) ||
+      /[\x00-\x1f]/.test(boardID)
+    ) {
+      return undefined
+    }
+    const root = join(directory, ".agentkaban", "boards", boardID)
+    let board: Board | undefined
+    try {
+      board = await readSnapshot(join(root, "snapshot.json"))
+    } catch {
+      return undefined
+    }
+    if (
+      !board ||
+      board.id !== boardID ||
+      !board.tasks ||
+      typeof board.tasks !== "object" ||
+      !board.config ||
+      typeof board.config !== "object" ||
+      !["active", "paused", "archived"].includes(board.status)
+    ) {
+      return undefined
+    }
+    const lock = await readBoardLockOwner(join(root, "board.lock"))
+    const reason = board.status === "archived" ? "archived" : lock ? "open in another window" : "snapshot-only view"
+    return {
+      board,
+      reason,
+      ...(lock === undefined ? {} : { ownerPid: lock.pid }),
+    }
+  }
+
+  private async inspectBoard(boardID: string): Promise<ReadOnlyBoard | undefined> {
+    const directories = new Set<string>()
+    const known = this.boardDirectories.get(boardID)
+    if (known) directories.add(known)
+    directories.add(this.options.directory)
+    for (const directory of directories) {
+      const inspection = await this.inspectSnapshot(directory, boardID)
+      if (inspection) return inspection
+    }
+    return undefined
+  }
+
+  private rememberReadOnly(board: ReadOnlyBoard): void {
+    this.readOnlyBoards.set(board.board.id, board)
+  }
+
+  private async readOnlyBoard(boardID: string): Promise<ReadOnlyBoard | undefined> {
+    const inspection = await this.inspectBoard(boardID)
+    if (inspection) {
+      this.rememberReadOnly(inspection)
+      return inspection
+    }
+    return this.readOnlyBoards.get(boardID)
+  }
+
   private async discover(directory: string): Promise<void> {
     const root = join(directory, ".agentkaban", "boards")
     let entries: string[]
@@ -612,10 +719,19 @@ export class KabanManager implements KabanManagerApi {
     }
     for (const boardID of entries) {
       if (this.runtimes.has(boardID)) continue
+      this.boardDirectories.set(boardID, directory)
+      const snapshot = await this.inspectSnapshot(directory, boardID)
+      // Archived boards stay visible through the snapshot, but must not be opened or locked.
+      if (snapshot?.board.status === "archived") {
+        this.rememberReadOnly(snapshot)
+        continue
+      }
       try {
         await this.ensureBoard(boardID, directory)
       } catch {
-        /* a locked or corrupt board is reported when it is opened explicitly */
+        // A locked or otherwise unavailable board remains listable from its snapshot.
+        if (snapshot) this.rememberReadOnly(snapshot)
+        else this.readOnlyBoards.delete(boardID)
       }
     }
   }
@@ -954,6 +1070,9 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async delegate(sessionID: string, input: DelegateInput): Promise<DelegateResult> {
+    if (!this.runtimes.has(sessionID) && this.readOnlyBoards.has(sessionID)) {
+      throw this.readOnlyError(sessionID) ?? new Error("board is read-only")
+    }
     const runtime = await this.ensureBoard(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       let board = runtime.store.state
@@ -1320,7 +1439,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async answer(sessionID: string, input: AnswerInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
@@ -1346,7 +1465,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async amend(sessionID: string, input: AmendInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
@@ -1382,7 +1501,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async message(sessionID: string, input: MessageInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const task = this.resolveTask(runtime.store.state, input.task)
       if (task.status !== "running" || !task.session) throw new Error(task.id + " is not running; use kaban_answer or kaban_amend")
@@ -1401,7 +1520,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async retry(sessionID: string, input: RetryInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
@@ -1430,7 +1549,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async cancel(sessionID: string, input: CancelInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       const task = this.resolveTask(board, input.task)
@@ -1476,7 +1595,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async halt(sessionID: string, input: HaltInput): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     return this.idempotent(sessionID, input.idempotency_key, async () => {
       const board = runtime.store.state
       if (board.status === "paused") return { ok: true, text: "board already paused" }
@@ -1501,7 +1620,7 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async setPreset(sessionID: string, preset: Preset): Promise<ActionResult> {
-    const runtime = this.requireLead(sessionID)
+    const runtime = this.requireWritableLead(sessionID)
     await this.emit(runtime, {
       type: "board.config",
       actor: "lead",
@@ -1751,13 +1870,39 @@ export class KabanManager implements KabanManagerApi {
 
   async boards(directory?: string): Promise<BoardSummaryView[]> {
     if (directory) await this.discover(directory)
-    return [...this.runtimes.values()]
-      .map(summaryOf)
-      .sort((left, right) => right.updatedAt - left.updatedAt)
+    const views = [...this.runtimes.values()].map((runtime) => summaryOf(runtime.store.state))
+    const seen = new Set(views.map((view) => view.id))
+    for (const boardID of this.boardDirectories.keys()) {
+      if (seen.has(boardID) || this.runtimes.has(boardID)) continue
+      const inspection = await this.readOnlyBoard(boardID).catch(() => undefined)
+      if (!inspection) continue
+      views.push(readOnlySummary(inspection))
+      seen.add(boardID)
+    }
+    return views.sort((left, right) => right.updatedAt - left.updatedAt)
   }
 
   async boardView(boardID: string): Promise<BoardDetailView> {
-    const runtime = this.runtime(boardID)
+    const runtime = this.runtimes.get(boardID)
+    if (runtime) return this.liveBoardView(runtime)
+    const readOnly = await this.readOnlyBoard(boardID)
+    if (!readOnly) {
+      throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
+    }
+    const board = readOnly.board
+    const agents = await this.catalog(board.directory)
+    return {
+      board: readOnlySummary(readOnly),
+      config: board.config,
+      agents,
+      tasks: Object.values(board.tasks).sort((left, right) => compareIDs(left.id, right.id)),
+      events: [],
+      locks: [],
+      critical_path: criticalPath(board),
+    }
+  }
+
+  private async liveBoardView(runtime: Runtime): Promise<BoardDetailView> {
     const board = runtime.store.state
     const agents = await this.catalog(board.directory)
     const events: EventView[] = []
@@ -1771,7 +1916,7 @@ export class KabanManager implements KabanManagerApi {
       isolation: holder.isolation,
     }))
     return {
-      board: summaryOf(runtime),
+      board: summaryOf(board),
       config: board.config,
       agents,
       tasks: Object.values(board.tasks).sort((left, right) => compareIDs(left.id, right.id)),
@@ -1782,7 +1927,16 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async taskView(boardID: string, taskID: string): Promise<{ task: Task; events: EventView[] }> {
-    const runtime = this.runtime(boardID)
+    const runtime = this.runtimes.get(boardID)
+    if (!runtime) {
+      const readOnly = await this.readOnlyBoard(boardID)
+      if (!readOnly) {
+        throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
+      }
+      const task = readOnly.board.tasks[taskID]
+      if (!task) throw new Error("unknown task " + taskID)
+      return { task, events: [] }
+    }
     const board = runtime.store.state
     const task = board.tasks[taskID]
     if (!task) throw new Error("unknown task " + taskID)
@@ -1791,7 +1945,15 @@ export class KabanManager implements KabanManagerApi {
   }
 
   async events(boardID: string, cursor?: number, limit?: number): Promise<{ events: EventView[]; next?: number }> {
-    const runtime = this.runtime(boardID)
+    const runtime = this.runtimes.get(boardID)
+    if (!runtime) {
+      const readOnly = await this.readOnlyBoard(boardID)
+      if (!readOnly) {
+        throw this.readOnlyError(boardID) ?? new Error("no AgentKaban board for this session; call kaban_delegate first")
+      }
+      // Snapshot-only views have no event log tail; paging stays empty by design.
+      return { events: [] }
+    }
     const page = await runtime.store.readEvents(cursor ?? 1, limit ?? 50)
     return { events: page.events.map(eventView), ...(page.next === undefined ? {} : { next: page.next }) }
   }
@@ -1926,7 +2088,6 @@ export class KabanManager implements KabanManagerApi {
   async leadGone(sessionID: string): Promise<void> {
     const runtime = this.runtimes.get(sessionID)
     if (!runtime) return
-<<<<<<< HEAD
     // Stop every live worker before its checkout disappears.
     for (const task of Object.values(runtime.store.state.tasks)) {
       if (task.status !== "running") continue
@@ -1935,12 +2096,9 @@ export class KabanManager implements KabanManagerApi {
       runtime.locks.remove(task.id)
       if (task.session) this.bindings.delete(task.session)
     }
-    if (runtime.store.state.status !== "archived") {
-=======
     this.clearIdempotency(runtime.store.boardID)
     const board = runtime.store.state
     if (board.status !== "archived") {
->>>>>>> fix/idempotency-cache
       await this.emit(runtime, {
         type: "board.status",
         actor: "system",
