@@ -5,7 +5,6 @@ import type { BoardDetailView, BoardSummaryView, EventView } from "../rpc"
 import type { Preset } from "../core/types"
 import type { definition } from "./definition"
 import {
-  MAX_EVENTS,
   boardDotStatus,
   boardName,
   budgetPercentage,
@@ -99,7 +98,7 @@ export function App(props: AppProps) {
     return percent === undefined ? {} : ({ "--akb-budget": percent + "%" } as JSX.CSSProperties)
   }
   const canRefresh = () => !busyAction() && !refreshing()
-  const hasMore = () => nextCursor() !== undefined && events().length < MAX_EVENTS
+  const hasMore = () => nextCursor() !== undefined
 
   let allToken = 0
   let boardToken = 0
@@ -107,6 +106,7 @@ export function App(props: AppProps) {
   let retryAttempt = 0
   let changeTimer: ReturnType<typeof setTimeout> | undefined
   let unsubscribe = () => {}
+  const changedBoards = new Set<string>()
 
   const hostDirectories = (): string[] => {
     const projects: (string | undefined)[] = []
@@ -173,6 +173,7 @@ export function App(props: AppProps) {
       ])
       if (token !== boardToken) return false
       setDetail(next)
+      setBoards((previous) => mergeBoards([next.board], previous))
       setHostReady(true)
       setError("")
       retryAttempt = 0
@@ -180,7 +181,9 @@ export function App(props: AppProps) {
         setEvents(mergeEvents(page && page.events.length > 0 ? page.events : next.events))
         setNextCursor(page?.next)
       } else {
-        setEvents((previous) => mergeEvents(next.events, previous))
+        // A light first page plus the board-view tail keeps the live region current without
+        // resetting the paging cursor or re-querying every host directory.
+        setEvents((previous) => mergeEvents(page?.events, next.events, previous))
       }
       return true
     } catch (cause) {
@@ -301,16 +304,60 @@ export function App(props: AppProps) {
     }
   }
 
-  const onChanged = () => {
+  /**
+   * Refresh only what the changed board needs. The selected board is reloaded in place
+   * (detail plus one event page); summaries for other changed boards are refreshed from
+   * their own directory. Host discovery stays on the initial load and manual refresh.
+   */
+  const refreshChanged = async () => {
+    const ids = [...changedBoards]
+    changedBoards.clear()
+    if (ids.length === 0) return
+    const selected = boardID()
+    const selectedChanged = ids.includes(selected)
+    if (selectedChanged) await loadBoard(selected, false)
+
+    const known = boards()
+    const directories = new Set<string>()
+    const unknown: string[] = []
+    for (const id of ids) {
+      if (id === selected) continue
+      const board = known.find((value) => value.id === id)
+      if (board) directories.add(board.directory)
+      else unknown.push(id)
+    }
+    await Promise.allSettled([
+      ...[...directories].map(async (directory) => {
+        try {
+          const page = await api.boards({ directory })
+          setBoards((previous) => mergeBoards(page.boards, previous))
+        } catch {
+          /* keep the last good summary when one directory is unavailable */
+        }
+      }),
+      ...unknown.map(async (id) => {
+        try {
+          const value = await api.board({ boardID: id })
+          setBoards((previous) => mergeBoards([value.board], previous))
+        } catch {
+          /* a board this window cannot see should not break the stream */
+        }
+      }),
+    ])
+  }
+
+  const onChanged = (change: { boardID: string; kind: string }) => {
+    if (!change?.boardID) return
     if (!hostReady()) {
       retryAttempt = 0
       scheduleRetry(250)
       return
     }
+    changedBoards.add(change.boardID)
     if (changeTimer) clearTimeout(changeTimer)
     changeTimer = setTimeout(() => {
       changeTimer = undefined
-      void loadAll(false)
+      void refreshChanged()
     }, 140)
   }
 
@@ -321,6 +368,7 @@ export function App(props: AppProps) {
 
   onCleanup(() => {
     unsubscribe()
+    changedBoards.clear()
     if (changeTimer) clearTimeout(changeTimer)
     if (retryTimer) clearTimeout(retryTimer)
   })
@@ -332,6 +380,7 @@ export function App(props: AppProps) {
     lastSessionKey = key
     if (changeTimer) clearTimeout(changeTimer)
     changeTimer = undefined
+    changedBoards.clear()
     setBoardID("")
     setDetail(undefined)
     setEvents([])

@@ -275,7 +275,11 @@ export function sortEventsNewestFirst(events: readonly EventView[]): EventView[]
   return [...events].sort((left, right) => right.seq - left.seq || right.at - left.at)
 }
 
-/** Merge event pages without duplicates, newest first, capped for the DOM. */
+/**
+ * Merge event pages without duplicates, newest first. The merged history is deliberately
+ * unbounded: capping it here made the event RPC cursor stop advancing and hid all history
+ * after the newest 200 records. The DOM still renders a bounded window (MAX_EVENTS).
+ */
 export function mergeEvents(
   ...groups: ReadonlyArray<readonly EventView[] | undefined | null>
 ): EventView[] {
@@ -286,9 +290,10 @@ export function mergeEvents(
       if (!current || event.at >= current.at) bySeq.set(event.seq, event)
     }
   }
-  return sortEventsNewestFirst([...bySeq.values()]).slice(0, MAX_EVENTS)
+  return sortEventsNewestFirst([...bySeq.values()])
 }
 
+/** Maximum event rows kept in the DOM; the merge buffer may hold more history. */
 export const MAX_EVENTS = 200
 
 /**

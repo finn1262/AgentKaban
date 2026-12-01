@@ -376,7 +376,8 @@ first, but timestamps must stay locally formatted and tabular. Use `.akb-event` 
 `.akb-event--immediate` for lead-attention events. The list is a
 `role="log" aria-live="polite"` region; initial history is rendered with `aria-live`
 off, then the live region is enabled. Page with the `events` RPC cursor; keep at most
-200 items in the DOM, with a "load older" affordance.
+200 items in the DOM while the loaded pages stay in memory, with a "load older" affordance.
+Mute the live region while a history page loads so the batch is not announced row by row.
 
 ## Accessibility
 
