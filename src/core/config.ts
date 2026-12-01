@@ -74,6 +74,27 @@ export function presetConfig(preset: Preset): BoardConfig {
   return normalizeConfig({ ...DEFAULT_CONFIG, ...PRESET_DEFAULTS[preset], preset })
 }
 
+/** The behavior fields a preset controls; the label is applied separately with them. */
+export type PresetPatch = Pick<
+  BoardConfig,
+  "max_concurrent" | "max_tasks_per_hour" | "attempt_cap" | "default_autonomy" | "review_default"
+>
+
+/**
+ * Pure helper for applying a preset: returns exactly the behavior fields the preset owns,
+ * so callers can patch the label and behavior in one board.config event.
+ */
+export function presetPatch(preset: Preset): PresetPatch {
+  const config = presetConfig(preset)
+  return {
+    max_concurrent: config.max_concurrent,
+    max_tasks_per_hour: config.max_tasks_per_hour,
+    attempt_cap: config.attempt_cap,
+    default_autonomy: config.default_autonomy,
+    review_default: config.review_default,
+  }
+}
+
 export function normalizeConfig(input: Partial<BoardConfig> | undefined): BoardConfig {
   const preset = input?.preset && PRESETS.includes(input.preset) ? input.preset : "balanced"
   const base = { ...DEFAULT_CONFIG, ...PRESET_DEFAULTS[preset], ...input, preset }

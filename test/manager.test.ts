@@ -436,4 +436,66 @@ describe("KabanManager", () => {
     expect(board.tasks[0].waiting_reason).toBe("lease_expired")
     await manager.dispose()
   })
+  it("setPreset applies strict behavior fields, not just the label", async () => {
+    const { manager } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "A", goal: "g", review: "none" }] })
+
+    await manager.setPreset(LEAD, "strict")
+
+    const view = await manager.boardView(LEAD)
+    expect(view.board.preset).toBe("strict")
+    expect(view.config).toMatchObject({
+      preset: "strict",
+      max_concurrent: 2,
+      max_tasks_per_hour: 30,
+      attempt_cap: 2,
+      default_autonomy: "ask",
+      review_default: "verify",
+    })
+    // Non-preset fields keep their previous values.
+    expect(view.config.max_depth).toBe(1)
+    expect(view.config.lease_ms).toBe(10 * 60_000)
+    await manager.dispose()
+  })
+
+  it("setPreset applies autonomous behavior fields, not just the label", async () => {
+    const { manager } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "A", goal: "g", review: "none" }] })
+
+    await manager.setPreset(LEAD, "autonomous")
+
+    const view = await manager.boardView(LEAD)
+    expect(view.board.preset).toBe("autonomous")
+    expect(view.config).toMatchObject({
+      preset: "autonomous",
+      max_concurrent: 8,
+      max_tasks_per_hour: 100,
+      attempt_cap: 4,
+      default_autonomy: "assume",
+      review_default: "none",
+    })
+    await manager.dispose()
+  })
+
+  it("delegate preset applies behavior fields without clobbering share_findings", async () => {
+    const { manager } = await setup()
+    await manager.delegate(LEAD, {
+      preset: "strict",
+      share_findings: true,
+      tasks: [{ title: "A", goal: "g", review: "none" }],
+    })
+
+    const view = await manager.boardView(LEAD)
+    expect(view.board.preset).toBe("strict")
+    expect(view.config).toMatchObject({
+      preset: "strict",
+      max_concurrent: 2,
+      max_tasks_per_hour: 30,
+      attempt_cap: 2,
+      default_autonomy: "ask",
+      review_default: "verify",
+      share_findings: true,
+    })
+    await manager.dispose()
+  })
 })
