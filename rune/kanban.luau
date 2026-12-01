@@ -8,7 +8,7 @@
 -- Layout contract:
 --   * a sessions strip with one small board button per non-archived board;
 --   * five status lanes (Needs you, Running, Queued, Done, Failed);
---   * wide: fixed 300 point lanes in one horizontal scroller, each lane with
+--   * wide: fixed 312 point lanes in one horizontal scroller, each lane with
 --     its own vertical card scroller;
 --   * narrow: the same lanes stacked in the single outer vertical scroller;
 --   * every card opens its task in the specific (split) mode.
@@ -18,11 +18,13 @@ local ui = require("@opencode/ui")
 local kanban = {}
 
 local WIDE_MIN_WIDTH = 760
--- Fixed lane geometry. The lane stays inside the brief's 310-320 point
--- window; cards fill the 292-point content column and never drift wider.
-local LANE_WIDTH = 312
+-- Fixed lane geometry. The 300 point token is the historical baseline; the
+-- polished column never lays out below 312 points, so cards keep a readable
+-- measure inside the 10 point lane padding.
+local LANE_WIDTH = 300
+local LANE_MIN_WIDTH = 312
 local LANE_PAD = 10
-local CARD_WIDTH = LANE_WIDTH - LANE_PAD * 2 - 2
+local CARD_WIDTH = LANE_MIN_WIDTH - LANE_PAD * 2
 local LANE_GAP = 14
 local NARROW_MAX_WIDTH = 560
 local HISTORY_LIMIT = 40
@@ -302,13 +304,12 @@ local function relativeTime(value: any): string
     return "earlier"
 end
 
-local function progressBar(percent: number, thickness: number, tone: string?): UiNode
+local function progressBar(percent: number, thickness: number): UiNode
     local value = clampPercent(percent) or 0
     local rest = 100 - value
-    local fill = tone or "accent"
     local pieces: { UiNode } = {}
     if value > 0 then
-        table.insert(pieces, ui.box({ grow = value, h = "full", fill = fill, radius = 2 }))
+        table.insert(pieces, ui.box({ grow = value, h = "full", fill = "accent", radius = 2 }))
     end
     if rest > 0 then
         table.insert(pieces, ui.box({ grow = rest, h = "full", fill = "surface-4", radius = 2 }))
@@ -411,7 +412,7 @@ local function boardChip(board: any): UiNode
     })
 end
 
-local function card(env: any, v: View, entry: any): UiNode
+local function card(env: any, v: View, entry: any, wide: boolean): UiNode
     local board = entry.board
     local task = entry.task
     local agents = entry.agents
@@ -518,7 +519,7 @@ local function card(env: any, v: View, entry: any): UiNode
             table.insert(progressChildren, ui.row({ w = "full", align = "center", gap = 6 }, summaryRow))
         end
         if percent ~= nil then
-            table.insert(progressChildren, progressBar(percent, 3, accent))
+            table.insert(progressChildren, progressBar(percent, 3))
         end
         if #progressChildren > 0 then
             table.insert(children, ui.col({ w = "full", gap = 4 }, progressChildren))
@@ -568,7 +569,7 @@ local function card(env: any, v: View, entry: any): UiNode
     local label = taskID .. " " .. title .. ", " .. statusWord(status) .. ", " .. boardName(board)
     return ui.row({
         key = "kanban-" .. boardID .. "-" .. taskID,
-        w = "full",
+        w = if wide then CARD_WIDTH else "full",
         align = "stretch",
         gap = 0,
         radius = 6,
@@ -576,6 +577,7 @@ local function card(env: any, v: View, entry: any): UiNode
         border = "border-weak",
         borderWidth = 1,
         hover = "surface-hover",
+        press = "surface-press",
         hoverGroup = true,
         clip = true,
         cursor = "pointer",
@@ -596,6 +598,8 @@ local function laneCount(count: number, lane: any): UiNode
     local active = count > 0
     return ui.row({
         align = "center",
+        justify = "center",
+        minW = 20,
         px = 6,
         py = 1,
         radius = 4,
@@ -615,7 +619,7 @@ end
 local function laneHeader(lane: any, count: number): UiNode
     return ui.row({ w = "full", align = "center", gap = 8 }, {
         ui.text(lane.label, {
-            size = 12,
+            size = 13,
             weight = "semibold",
             color = "text-strong",
             noWrap = true,
@@ -633,19 +637,37 @@ local function laneHeader(lane: any, count: number): UiNode
     })
 end
 
+-- The lane has no dashed border token, so a short run of quiet dashes states
+-- the empty frame without adding noise.
+local function dashRule(): UiNode
+    local dashes: { UiNode } = {}
+    for _ = 1, 7 do
+        table.insert(dashes, ui.box({
+            w = 10,
+            minW = 10,
+            h = 2,
+            minH = 2,
+            radius = 1,
+            fill = "surface-4",
+        }))
+    end
+    return ui.row({ w = "full", align = "center", justify = "center", gap = 4 }, dashes)
+end
+
 -- A dim inset callout instead of a bare line: the lane keeps its frame and
 -- reads as intentionally empty rather than broken.
 local function emptyLane(lane: any): UiNode
     return ui.col({
         w = "full",
-        gap = 3,
-        pad = 14,
+        gap = 5,
+        pad = 10,
         radius = 6,
         fill = "surface-2",
         border = "border-weak",
         borderWidth = 1,
         center = true,
     }, {
+        dashRule(),
         ui.text("Nothing here", {
             size = 11,
             weight = "medium",
@@ -677,7 +699,7 @@ local function laneNode(lane: any, entries: { any }, env: any, v: View, wide: bo
         table.insert(cards, emptyLane(lane))
     else
         for _, entry in ipairs(shown) do
-            table.insert(cards, card(env, v, entry))
+            table.insert(cards, card(env, v, entry, wide))
         end
         if more > 0 then
             table.insert(cards, ui.text("+" .. tostring(more) .. " more in session boards", {
@@ -687,34 +709,46 @@ local function laneNode(lane: any, entries: { any }, env: any, v: View, wide: bo
         end
     end
 
+    local header = ui.col({
+        w = "full",
+        gap = 8,
+        px = LANE_PAD,
+        pt = 9,
+        pb = 8,
+    }, {
+        laneHeader(lane, count),
+        ui.box({ w = "full", h = 1, minH = 1, fill = "border-weak" }),
+    })
+
     local list = ui.col({
-        w = if wide then CARD_WIDTH else "full",
+        w = "full",
         gap = 8,
         grow = if wide then 1 else nil,
         shrink = true,
         minH = 0,
         scrollY = wide,
-        pr = if wide then 2 else nil,
-        pb = if wide then 4 else nil,
+        px = LANE_PAD,
+        pt = 8,
+        pb = 10,
     }, cards)
 
     return ui.col({
         key = lane.key,
         w = if wide then LANE_WIDTH else "full",
+        minW = if wide then LANE_MIN_WIDTH else nil,
         maxW = if wide then nil else NARROW_MAX_WIDTH,
         shrink = if wide then false else true,
         h = if wide then "full" else nil,
         minH = 0,
-        gap = 10,
-        pad = LANE_PAD,
+        gap = 0,
         radius = 8,
         fill = "surface-1",
         border = "border-weak",
         borderWidth = 1,
         clip = true,
     }, {
-        ui.box({ w = "full", h = 3, minH = 3, fill = lane.tone, radius = 2 }),
-        laneHeader(lane, count),
+        ui.box({ w = "full", h = 3, minH = 3, fill = lane.tone }),
+        header,
         list,
     })
 end
@@ -725,7 +759,7 @@ local function sessionsStrip(boards: { any }, env: any, v: View, narrow: boolean
         ui.text("Sessions", {
             size = 11,
             weight = "semibold",
-            color = "text-weaker",
+            color = "text-weak",
             noWrap = true,
         }),
         ui.text(plural(#boards, "board"), {
@@ -779,7 +813,7 @@ local function failureLine(count: number): UiNode
             align = "center",
             gap = 8,
             px = 10,
-            py = 6,
+            py = 8,
             radius = 6,
             fill = "status-warning-bg",
         }, {
@@ -937,7 +971,7 @@ function kanban.render(env: any, v: View, props: PanelProps): UiNode
     table.insert(nodes, ui.col({
         key = "kanban-lanes",
         w = "full",
-        gap = LANE_GAP,
+        gap = 12,
         px = 16,
         pb = 20,
         align = "center",

@@ -66,6 +66,18 @@ local STATUS_COLOR = {
     cancelled = "text-weaker",
 }
 
+-- The left rail on a task row. It mirrors the kanban card rail so the two
+-- lists read the same way, while cancelled and pending stay deliberately quiet.
+local STATUS_ACCENT = {
+    pending = "surface-4",
+    ready = "status-info",
+    running = "accent",
+    waiting_lead = "status-warning",
+    done = "status-success",
+    failed = "status-danger",
+    cancelled = "surface-4",
+}
+
 -- Attention order for the task list. A task that needs the lead comes first,
 -- then work that is under way, then work that can start, then failures, then
 -- the quiet history. Ties are broken by priority (ascending) and id.
@@ -106,6 +118,11 @@ end
 local function statusColor(status: string?): string
     if not status then return "text-weaker" end
     return STATUS_COLOR[status] or "text-weaker"
+end
+
+local function statusAccent(status: string?): string
+    if not status then return "surface-4" end
+    return STATUS_ACCENT[status] or "surface-4"
 end
 
 local function boardLabel(status: string?): string
@@ -568,6 +585,7 @@ local function modeSelector(env: any, v: View, mode: string): UiNode
             key = "mode-" .. id,
             text = label,
             size = "small",
+            px = 7,
             variant = if active then "primary" else "ghost",
             pressed = active,
             help = help,
@@ -598,9 +616,9 @@ end
 local function presetSelect(env: any, v: View, board: any): UiNode
     return ui.select({
         key = "preset",
-        w = 120,
+        w = 108,
         shrink = true,
-        minW = 92,
+        minW = 88,
         label = "Preset",
         help = "Board preset",
         value = if type(board) == "table" then asString(board.preset) else nil,
@@ -652,14 +670,15 @@ local function headerBoardName(board: any): UiNode
         help = asString(board.directory),
     }, {
         ui.text(boardName(board), {
-            size = 12,
-            color = "text-weak",
+            size = 13,
+            weight = "medium",
+            color = "text-base",
             truncate = true,
             shrink = true,
             minW = 0,
         }),
         ui.text(" - " .. shortID(board.id), {
-            size = 11,
+            size = 10,
             color = "text-weaker",
             mono = true,
             noWrap = true,
@@ -754,29 +773,54 @@ end
 -- what the aggregate work looks like, and which board belongs to this chat.
 local function allSummary(env: any, props: PanelProps, tasks: { any }, liveBoards: number, archivedBoards: number): UiNode
     local counts = countTasks(tasks)
-    local detail: { UiNode } = {
-        text(plural(#tasks, "task"), { size = 11, color = "text-weaker", noWrap = true }),
-    }
-    if counts.running > 0 then
-        table.insert(detail, text(plural(counts.running, "running", "running"), {
+    local queued = counts.pending + counts.ready
+    local detail: { UiNode } = {}
+    if #tasks == 0 then
+        table.insert(detail, text("No tasks yet", { size = 11, color = "text-weaker", noWrap = true }))
+    else
+        table.insert(detail, text(plural(#tasks, "task"), {
             size = 11,
-            color = "accent",
+            color = "text-weaker",
             noWrap = true,
         }))
-    end
-    if counts.waiting > 0 then
-        table.insert(detail, text(plural(counts.waiting, "waiting", "waiting"), {
-            size = 11,
-            color = "status-warning",
-            noWrap = true,
-        }))
-    end
-    if counts.failed > 0 then
-        table.insert(detail, text(plural(counts.failed, "failed", "failed"), {
-            size = 11,
-            color = "status-danger",
-            noWrap = true,
-        }))
+        if counts.running > 0 then
+            table.insert(detail, text(plural(counts.running, "running", "running"), {
+                size = 11,
+                weight = "medium",
+                color = "accent",
+                noWrap = true,
+            }))
+        end
+        if counts.waiting > 0 then
+            table.insert(detail, text(plural(counts.waiting, "waiting", "waiting"), {
+                size = 11,
+                weight = "medium",
+                color = "status-warning",
+                noWrap = true,
+            }))
+        end
+        if queued > 0 then
+            table.insert(detail, text(plural(queued, "queued", "queued"), {
+                size = 11,
+                color = "status-info",
+                noWrap = true,
+            }))
+        end
+        if counts.failed > 0 then
+            table.insert(detail, text(plural(counts.failed, "failed", "failed"), {
+                size = 11,
+                weight = "medium",
+                color = "status-danger",
+                noWrap = true,
+            }))
+        end
+        if counts.done > 0 then
+            table.insert(detail, text(plural(counts.done, "done", "done"), {
+                size = 11,
+                color = "status-success",
+                noWrap = true,
+            }))
+        end
     end
     if archivedBoards > 0 then
         table.insert(detail, text(plural(archivedBoards, "archived session") .. " hidden", {
@@ -807,6 +851,7 @@ local function header(env: any, v: View, props: PanelProps): UiNode
     local board = if allMode then nil else env.selectedBoard()
     local tasks = modeTasks(env, mode)
     local showCounts = props.placement ~= "mobile" and props.width >= HEADER_COUNTS_MIN_WIDTH
+    local compactHeader = props.placement == "mobile" or props.width < SPLIT_MIN_WIDTH
 
     local liveBoards = 0
     local archivedBoards = 0
@@ -820,12 +865,12 @@ local function header(env: any, v: View, props: PanelProps): UiNode
 
     local actions: { UiNode } = {}
     local top: { UiNode } = {
-        ui.row({ align = "center", gap = 10, shrink = true, minW = 0 }, {
+        ui.row({ align = "center", gap = 8, shrink = true, minW = 0 }, {
             text("AgentKaban", { size = 15, weight = "semibold", color = "text-strong", noWrap = true }),
             modeSelector(env, v, mode),
         }),
     }
-    if board then
+    if board and not compactHeader then
         table.insert(top, boardPill(board.status))
     end
     table.insert(top, ui.spacer({ grow = 1, minW = 8 }))
@@ -855,14 +900,21 @@ local function header(env: any, v: View, props: PanelProps): UiNode
             end),
         }))
     end
-    table.insert(top, ui.row({ align = "center", gap = 6, wrap = true, shrink = true, minW = 0 }, actions))
+    table.insert(top, ui.row({
+        align = "center",
+        justify = "end",
+        gap = 6,
+        wrap = false,
+        grow = 1,
+        shrink = board == nil,
+        minW = if board then 230 else 0,
+    }, actions))
 
     local bottom: { UiNode } = {}
     if allMode then
         table.insert(bottom, allSummary(env, props, tasks, liveBoards, archivedBoards))
-        table.insert(bottom, ui.spacer({ grow = 1, minW = 8 }))
-        if showCounts then table.insert(bottom, countBadges(tasks, nil)) end
     elseif board then
+        if compactHeader then table.insert(bottom, boardPill(board.status)) end
         table.insert(bottom, headerBoardName(board))
         if not showCounts then table.insert(bottom, compactCountSummary(tasks)) end
         if board.status == "paused" and type(board.pausedReason) == "string" and board.pausedReason ~= "" then
@@ -891,7 +943,7 @@ local function header(env: any, v: View, props: PanelProps): UiNode
         if picker then table.insert(bottom, picker) end
     end
 
-    return ui.col({ w = "full", gap = 7, px = 16, pt = 10, pb = 8 }, {
+    return ui.col({ w = "full", gap = 8, px = 16, pt = 12, pb = 10 }, {
         ui.row({ w = "full", align = "center", gap = 8, wrap = true }, top),
         ui.row({ w = "full", align = "center", gap = 8, wrap = true }, bottom),
         statusMeter(tasks),
@@ -959,15 +1011,12 @@ local function taskRow(env: any, v: View, task: any, agents: { any }): UiNode
     local title = tostring(task.title or "")
     local children: { UiNode } = {}
 
-    if selected then
-        table.insert(children, ui.box({
-            w = 3,
-            minW = 3,
-            h = "full",
-            fill = "accent",
-            radius = 2,
-        }))
-    end
+    table.insert(children, ui.box({
+        w = 3,
+        minW = 3,
+        h = "full",
+        fill = if selected then "accent" else statusAccent(task.status),
+    }))
 
     local meta: { UiNode } = {
         ui.text(tostring(task.id or ""), {
@@ -1004,7 +1053,8 @@ local function taskRow(env: any, v: View, task: any, agents: { any }): UiNode
     local content: { UiNode } = {
         ui.text(title, {
             size = 13,
-            weight = "medium",
+            weight = "semibold",
+            lineHeight = 17,
             color = if dim then "text-weak" else "text-strong",
             wrap = true,
             selectable = true,
@@ -1068,7 +1118,7 @@ local function taskRow(env: any, v: View, task: any, agents: { any }): UiNode
         gap = 3,
         py = 8,
         pr = 9,
-        pl = if selected then 9 else 12,
+        pl = 9,
     }, content))
 
     local label = tostring(task.id or "") .. " " .. title .. ", " .. statusWord(task.status)
