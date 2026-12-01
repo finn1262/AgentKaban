@@ -195,7 +195,7 @@ describe("verifyTask", () => {
         { kind: "file_exists", spec: "note.txt" },
         { kind: "file_exists", spec: "evidence" },
         { kind: "file_exists", spec: "missing.txt" },
-        { kind: "file_exists", spec: "..\\outside.txt" },
+        { kind: "file_exists", spec: join("..", "outside.txt") },
       ]),
       workspace,
       runner,
