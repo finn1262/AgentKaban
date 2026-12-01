@@ -788,13 +788,13 @@ const doneResult = {
       type: "array",
       items: change,
       maxItems: CHANGES_LIMIT,
-      description: "Files added, modified or deleted.",
+      description: "Files added, modified or deleted. Every path must match a task touches.write glob.",
     },
     artifacts: {
       type: "array",
       items: { type: "string", minLength: 1, maxLength: PATH_LIMIT },
       maxItems: ARTIFACTS_LIMIT,
-      description: "Project-relative artifact refs, never inline bulk text.",
+      description: "Project-relative artifact refs, never inline bulk text. Refs are not writes and are not checked against touches.write.",
     },
     verification: {
       type: "array",

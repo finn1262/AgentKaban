@@ -1,5 +1,6 @@
 import { isAbsolute } from "node:path"
 import { enforceRisk } from "../core/config"
+import { globMatches } from "../core/glob"
 import { formatTaskID, normalizeTaskRef, resolveTaskRef } from "../core/ids"
 import { assertConfinedGlob, confinePath, isUrl, looksLikePath } from "../core/paths"
 import { isTerminal } from "../core/types"
@@ -756,6 +757,7 @@ function checkResultPath(fail: FieldFail, field: string, value: unknown): void {
   if (problem) fail(field, problem)
 }
 
+
 function checkTextLength(fail: FieldFail, field: string, value: unknown, limit: number): void {
   if (typeof value === "string" && value.length > limit) {
     fail(field, "is " + value.length + " characters; cap is " + limit)
@@ -766,7 +768,35 @@ function checkItemCount(fail: FieldFail, field: string, value: unknown[], limit:
   if (value.length > limit) fail(field, "has " + value.length + " items; cap is " + limit)
 }
 
-/** Validate a worker result against the caps and path rules. */
+/**
+ * Result changes are reported paths, not filesystem writes. Match them textually
+ * against the declared write globs; this is not a symlink sandbox.
+ */
+function checkReportedChange(
+  fail: FieldFail,
+  field: string,
+  task: Task,
+  value: unknown,
+): void {
+  if (typeof value !== "string" || !value.trim()) return
+  const path = value.trim()
+  if (relativePathProblem(path)) return
+  const allowed = Array.isArray(task.touches?.write)
+    ? task.touches.write.filter((glob): glob is string => typeof glob === "string" && Boolean(glob.trim()))
+    : []
+  if (allowed.length > 0 && allowed.some((glob) => globMatches(glob, path))) return
+  fail(
+    field,
+    "reported change \"" +
+      path +
+      "\" is outside declared write touches (allowed: " +
+      (allowed.length > 0 ? allowed.join(", ") : "none") +
+      ")",
+  )
+}
+
+/** Validate a worker result against the caps and path rules. Reported changes must match the task write globs. */
+
 export function validateResult(task: Task, result: Result): { ok: boolean; errors: string[] } {
   const errors: string[] = []
   const fail: FieldFail = (field, message) => errors.push(field + ": " + message)
@@ -807,12 +837,16 @@ export function validateResult(task: Task, result: Result): { ok: boolean; error
       }
       const entry = change as { path?: unknown; op?: unknown }
       checkResultPath(fail, "changes[" + index + "].path", entry.path)
+      checkReportedChange(fail, "changes[" + index + "].path", task, entry.path)
       if (entry.op !== "add" && entry.op !== "mod" && entry.op !== "del") {
         fail("changes[" + index + "].op", "must be \"add\", \"mod\", or \"del\"")
       }
     })
   }
 
+  // Artifacts are opaque refs, often written by the engine or verifier under
+  // .agentkaban/. They are not task writes, so only project-root confinement
+  // applies; touches.write does not constrain them.
   if (!Array.isArray(value.artifacts)) {
     fail("artifacts", "must be an array of project-relative artifact refs")
   } else {

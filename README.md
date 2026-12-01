@@ -244,6 +244,7 @@ AgentKaban keeps the same hard limits under every preset. Presets only change so
 - **Event log only.** No module writes task files directly. State changes are events; the reducer is the only state machine.
 - **Actor-aware transitions.** The engine is the only actor that starts or finishes work. A worker can only affect its own leased task.
 - **Path confinement.** `context_refs`, `touches`, artifacts, and verifier paths must stay inside the project root. URLs in `context_refs` are allowed but are not fetched by the engine.
+- **Reported changes.** Every `changes[].path` in a `kaban_done` result must match a `touches.write` glob. This is reported-change enforcement, not a filesystem or symlink sandbox. Artifacts are refs and only need to stay inside the project root.
 - **File locks.** Write globs conflict with read and write; read/read is allowed. Tasks with `isolation: "worktree"` skip lock checks because they write in their own checkout.
 - **Hard limits.** Concurrency ≤ 8, creation ≤ 100 tasks/hour, depth ≤ 1, attempts ≤ 5, fix rounds ≤ 5, lease 30 s–60 min, idle 10 s–10 min, await 1–900 s, debounce 0–10 s, token budget ≤ 100M, USD budget ≤ $10,000.
 - **Leases.** A running task holds a lease. Expired leases return to `waiting_lead` with `lease_expired`; the manager reconciles the session instead of silently double-dispatching.
