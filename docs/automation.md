@@ -57,3 +57,10 @@ The repository setting **Allow GitHub Actions to create and approve pull request
 - The agent reviews at most 120 changed files or 4,000 changed lines.
 - If branch protection requires checks that are still running, the direct merge can fail. The pull request stays open and the workflow reports it.
 - The free model is rate-limited and may be unavailable. Set `OPENCODE_MODEL` and `OPENCODE_API_KEY` to use a paid model.
+
+## Troubleshooting
+
+- **The review job is skipped:** check the `skip-auto-merge` label, the author, the source branch, the draft state, the change size, and whether the pull request touches workflow or installer files.
+- **The bot cannot approve:** enable **Allow GitHub Actions to create and approve pull requests** in the repository Actions settings.
+- **No release was created:** the pull request may only change documentation or automation, may have the `skip-release` label, or may not have merged yet. Check the Release workflow run.
+- **The review model is unavailable:** set the `OPENCODE_MODEL` repository variable and the matching `OPENCODE_API_KEY` secret.
