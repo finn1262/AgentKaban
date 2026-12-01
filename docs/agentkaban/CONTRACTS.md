@@ -110,7 +110,8 @@ export class BoardStore {
   open(): Promise<{ board: Board; warnings: string[] }>
   append(input: EventInput): Promise<KabanEvent>          // assigns seq + at, fsyncs, reduces
   appendMany(inputs: EventInput[]): Promise<KabanEvent[]>
-  readEvents(cursor?: number, limit?: number): Promise<{ events: KabanEvent[]; next?: number }>
+  readEvents(cursor?: number, limit?: number): Promise<{ events: KabanEvent[]; next?: number }> // page clamp: 200
+  readAllEvents(): Promise<KabanEvent[]> // complete in-memory history after queued appends
   logTail(taskID: string, lines?: number): Promise<string>
   writeArtifact(taskID: string, name: string, content: string): Promise<string> // returns project-relative ref
   artifactRef(taskID: string, name: string): string
@@ -127,6 +128,9 @@ export class BoardStore {
   `board.lock`.
 - Single in-process write queue. Windows retry for snapshot rename. `board.lock` only
   stops a second server process from owning the board.
+- `readEvents` is the UI paging contract and clamps a page to 200 events. `readAllEvents`
+  returns the complete in-memory history after queued appends drain; `kaban_get` and
+  `taskView` use it so older task events are not hidden by the page clamp.
 - Snapshot every 50 events or 30 seconds, whichever is first. Export `board.md` on change
   (best effort; failure is a warning, not a board failure).
 - `open()` creates the board (via `board.created`) when the log is empty, using the
