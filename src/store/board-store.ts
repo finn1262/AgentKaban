@@ -23,6 +23,15 @@ export interface BoardStoreOptions {
   snapshotEvery?: number
   /** Snapshot after this many milliseconds. Default 30_000. */
   snapshotIntervalMs?: number
+  /** Debounce board.md writes by this many milliseconds. Default 250. */
+  markdownDebounceMs?: number
+  /**
+   * Move events covered by the latest snapshot into the archive once this many
+   * events have accumulated in the active log. Default 200.
+   */
+  archiveEvery?: number
+  /** Keep at most this many events in the archive. Default 5000. */
+  archiveMaxEntries?: number
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
@@ -32,6 +41,9 @@ export type EventInput = DistributiveOmit<KabanEvent, "seq" | "at"> & { at?: num
 
 const DEFAULT_SNAPSHOT_EVERY = 50
 const DEFAULT_SNAPSHOT_INTERVAL_MS = 30_000
+const DEFAULT_MARKDOWN_DEBOUNCE_MS = 250
+const DEFAULT_ARCHIVE_EVERY = 200
+const DEFAULT_ARCHIVE_MAX_ENTRIES = 5_000
 const DEFAULT_READ_LIMIT = 50
 const MAX_READ_LIMIT = 200
 const DEFAULT_TAIL_LINES = 40
@@ -226,6 +238,15 @@ function buildEvent(input: EventInput, seq: number, at: number): KabanEvent {
   return { ...input, seq, at } as unknown as KabanEvent
 }
 
+/** Merge history sources by seq, keeping order and preferring the later source on duplicates. */
+function mergeEvents(...groups: KabanEvent[][]): KabanEvent[] {
+  const bySeq = new Map<number, KabanEvent>()
+  for (const group of groups) {
+    for (const event of group) bySeq.set(event.seq, event)
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq)
+}
+
 /**
  * The event log is the database. This class owns the append queue, recovery, snapshots,
  * the advisory process lock, Markdown export, artifacts and task log tails.
@@ -240,13 +261,18 @@ export class BoardStore {
   private readonly now: () => number
   private readonly snapshotEvery: number
   private readonly snapshotIntervalMs: number
+  private readonly markdownDebounceMs: number
+  private readonly archiveEvery: number
+  private readonly archiveMaxEntries: number
   private readonly logFile: string
   private readonly snapshotFile: string
+  private readonly archiveFile: string
   private readonly markdownFile: string
   private readonly lockFile: string
   private readonly artifactsDir: string
   private readonly logsDir: string
   private readonly log: EventLog
+  private readonly archiveLog: EventLog
 
   private queue: Promise<void> = Promise.resolve()
   private current?: Board
@@ -260,6 +286,11 @@ export class BoardStore {
   private warnings: string[] = []
   private lastSnapshotSeq = 0
   private lastSnapshotAt = 0
+  private archiveEvents: KabanEvent[] = []
+  private archiveThroughSeq = 0
+  private activeNeedsArchiveCleanup = false
+  private markdownTimer?: NodeJS.Timeout
+  private markdownDirty = false
 
   constructor(options: BoardStoreOptions) {
     if (!options || typeof options !== "object") throw new Error("BoardStore requires options")
@@ -273,14 +304,19 @@ export class BoardStore {
     this.now = options.now ?? Date.now
     this.snapshotEvery = positiveInteger(options.snapshotEvery, DEFAULT_SNAPSHOT_EVERY)
     this.snapshotIntervalMs = positiveInteger(options.snapshotIntervalMs, DEFAULT_SNAPSHOT_INTERVAL_MS)
+    this.markdownDebounceMs = positiveInteger(options.markdownDebounceMs, DEFAULT_MARKDOWN_DEBOUNCE_MS)
+    this.archiveEvery = positiveInteger(options.archiveEvery, DEFAULT_ARCHIVE_EVERY)
+    this.archiveMaxEntries = positiveInteger(options.archiveMaxEntries, DEFAULT_ARCHIVE_MAX_ENTRIES)
 
     this.logFile = join(this.root, "events.jsonl")
     this.snapshotFile = join(this.root, "snapshot.json")
+    this.archiveFile = join(this.root, "events.archive.jsonl")
     this.markdownFile = join(this.root, "board.md")
     this.lockFile = join(this.root, "board.lock")
     this.artifactsDir = join(this.root, "artifacts")
     this.logsDir = join(this.root, "logs")
     this.log = new EventLog(this.logFile)
+    this.archiveLog = new EventLog(this.archiveFile)
   }
 
   get state(): Board {
@@ -333,30 +369,47 @@ export class BoardStore {
       this.requireWritable()
       if (!Array.isArray(inputs)) throw new Error("appendMany requires an array of events")
       if (inputs.length === 0) return []
-      const written: KabanEvent[] = []
+
+      // Reduce the whole valid prefix first, then persist it with one EventLog write.
+      // Keeping the prefix on a later failure preserves the historical "events before
+      // the failing index are applied" guarantee.
+      const prepared: KabanEvent[] = []
+      let next = this.current as Board
+      let failedAt: number | undefined
+      let failure: unknown
       for (let index = 0; index < inputs.length; index += 1) {
-        let event: KabanEvent
-        let next: Board
         try {
-          event = this.prepareEvent(inputs[index])
-          next = reduce(this.current as Board, event)
+          const event = this.prepareEvent(inputs[index], next)
+          next = reduce(next, event)
+          prepared.push(event)
         } catch (error) {
-          throw new Error("BoardStore.appendMany failed at index " + index + ": " + messageOf(error), { cause: error })
+          failedAt = index
+          failure = error
+          break
         }
+      }
+
+      if (prepared.length > 0) {
         try {
-          await this.log.append(event)
+          await this.log.appendMany(prepared)
         } catch (error) {
           throw new Error(
-            "BoardStore.appendMany: cannot write seq " + event.seq + " at index " + index + ": " + messageOf(error),
+            "BoardStore.appendMany: cannot write " + prepared.length + " event(s) through seq " +
+              prepared[prepared.length - 1].seq + ": " + messageOf(error),
             { cause: error },
           )
         }
         this.current = next
-        this.events.push(event)
-        written.push(event)
+        this.events.push(...prepared)
+        await this.afterChange()
       }
-      await this.afterChange()
-      return written
+
+      if (failedAt !== undefined) {
+        throw new Error("BoardStore.appendMany failed at index " + failedAt + ": " + messageOf(failure), {
+          cause: failure,
+        })
+      }
+      return prepared
     })
   }
 
@@ -373,11 +426,7 @@ export class BoardStore {
     return { events: selected }
   }
 
-  /**
-   * Complete in-memory history once pending appends drain. Engine lookups such as
-   * kaban_get and taskView use this so task events are never lost to the readEvents
-   * page clamp; UI paging must keep using readEvents(cursor, limit).
-   */
+  /** Complete in-memory history after the append queue drains, including archived events. */
   async readAllEvents(): Promise<KabanEvent[]> {
     if (!this.current) throw new Error("BoardStore is not open")
     await this.queue
@@ -423,17 +472,30 @@ export class BoardStore {
   snapshot(): Promise<void> {
     if (!this.current) return Promise.reject(new Error("BoardStore is not open"))
     if (this.closed) return Promise.reject(new Error("BoardStore is closed"))
-    return this.enqueue(() => this.writeSnapshotNow())
+    this.cancelMarkdownTimer()
+    return this.enqueue(async () => {
+      this.cancelMarkdownTimer()
+      await this.writeMarkdownNow()
+      await this.writeSnapshotNow()
+    })
   }
 
   exportMarkdown(): Promise<void> {
     if (!this.current) return Promise.reject(new Error("BoardStore is not open"))
     if (this.closed) return Promise.reject(new Error("BoardStore is closed"))
-    return this.enqueue(() => this.writeMarkdownNow())
+    this.cancelMarkdownTimer()
+    return this.enqueue(() => {
+      this.cancelMarkdownTimer()
+      return this.writeMarkdownNow()
+    })
   }
 
+  /** Drain queued work and deterministically write a pending debounced board.md. */
   async flush(): Promise<void> {
     await this.queue
+    if (!this.markdownDirty) return
+    this.cancelMarkdownTimer()
+    await this.enqueue(() => this.writeMarkdownNow())
   }
 
   close(): Promise<void> {
@@ -444,10 +506,12 @@ export class BoardStore {
 
   private async doClose(): Promise<void> {
     this.closed = true
+    this.cancelMarkdownTimer()
     if (this.opening) {
       await this.opening.catch(() => undefined)
     }
     await this.queue
+    this.cancelMarkdownTimer()
     if (this.current) {
       try {
         await this.writeSnapshotNow()
@@ -491,19 +555,15 @@ export class BoardStore {
     }
   }
 
-  private prepareEvent(input: EventInput): KabanEvent {
+  private prepareEvent(input: EventInput, base: Board = this.current as Board): KabanEvent {
     if (!input || typeof input !== "object") throw new Error("event input must be an object")
     const at = input.at ?? this.now()
     if (!Number.isFinite(at)) throw new Error("event at must be a finite number")
-    return buildEvent(input, (this.current as Board).last_seq + 1, at)
+    return buildEvent(input, base.last_seq + 1, at)
   }
 
   private async afterChange(): Promise<void> {
-    try {
-      await this.writeMarkdownNow()
-    } catch (error) {
-      this.warnings.push("board.md export failed: " + messageOf(error))
-    }
+    this.scheduleMarkdown()
     try {
       if (!this.current) return
       const countDue = this.current.last_seq - this.lastSnapshotSeq >= this.snapshotEvery
@@ -515,17 +575,79 @@ export class BoardStore {
     }
   }
 
+  private scheduleMarkdown(): void {
+    this.markdownDirty = true
+    if (this.markdownTimer) return
+    this.markdownTimer = setTimeout(() => {
+      this.markdownTimer = undefined
+      if (this.closed || !this.current) return
+      void this.enqueue(() => this.writeMarkdownNow()).catch((error: unknown) => {
+        this.warnings.push("board.md export failed: " + messageOf(error))
+      })
+    }, this.markdownDebounceMs)
+    this.markdownTimer.unref?.()
+  }
+
+  private cancelMarkdownTimer(): void {
+    if (!this.markdownTimer) return
+    clearTimeout(this.markdownTimer)
+    this.markdownTimer = undefined
+  }
+
   private async writeSnapshotNow(): Promise<void> {
     if (!this.current) throw new Error("BoardStore is not open")
     await writeSnapshot(this.snapshotFile, this.current)
     this.lastSnapshotSeq = this.current.last_seq
     this.lastSnapshotAt = this.now()
+    try {
+      await this.rotateArchive()
+    } catch (error) {
+      this.warnings.push("archive rotation failed: " + messageOf(error))
+    }
+  }
+
+  /**
+   * Move snapshot-covered events out of the active log after the snapshot is durable.
+   * The archive is written atomically first, then the active log is replaced atomically.
+   * A crash in between can only duplicate events (deduped on open), never lose them.
+   * The archive keeps the newest `archiveMaxEntries` entries; older history is dropped
+   * because the snapshot already represents that state.
+   */
+  private async rotateArchive(): Promise<void> {
+    const board = this.current
+    if (!board) return
+    const snapshotSeq = board.last_seq
+    const candidates = this.events.filter(
+      (event) => event.seq > this.archiveThroughSeq && event.seq <= snapshotSeq,
+    )
+    if (candidates.length < this.archiveEvery && !this.activeNeedsArchiveCleanup) return
+
+    if (candidates.length > 0) {
+      const merged = mergeEvents(this.archiveEvents, candidates)
+      const kept =
+        merged.length > this.archiveMaxEntries ? merged.slice(merged.length - this.archiveMaxEntries) : merged
+      await this.archiveLog.replaceAll(kept)
+      this.archiveEvents = kept
+      this.archiveThroughSeq = kept.length ? kept[kept.length - 1].seq : this.archiveThroughSeq
+    }
+
+    try {
+      const tail = this.events.filter((event) => event.seq > snapshotSeq)
+      await this.log.replaceAll(tail)
+      this.activeNeedsArchiveCleanup = false
+    } catch (error) {
+      // The archive is already durable, so leaving the active log untouched is safe:
+      // the next snapshot retries the trim and duplicates are deduped on open.
+      this.activeNeedsArchiveCleanup = true
+      throw error
+    }
   }
 
   private async writeMarkdownNow(): Promise<void> {
     if (!this.current) throw new Error("BoardStore is not open")
     const recent = this.events.slice(-MAX_RECENT_EVENTS)
     await writeTextAtomic(this.markdownFile, renderBoardMarkdown(this.current, recent))
+    this.markdownDirty = false
   }
 
   private async doOpen(): Promise<{ board: Board; warnings: string[] }> {
@@ -571,12 +693,38 @@ export class BoardStore {
         if (removed && corruptReason) warnings.push("dropped truncated final log line")
       }
 
+      let archiveEvents: KabanEvent[] = []
+      let archiveUnavailable = false
+      try {
+        const archived = await this.archiveLog.readAll()
+        archiveEvents = archived.events
+        warnings.push(...archived.warnings)
+        if (archived.truncatedTail) {
+          await this.archiveLog.replaceAll(archiveEvents)
+          warnings.push("repaired truncated archive " + this.archiveFile)
+        }
+      } catch (error) {
+        archiveUnavailable = true
+        warnings.push("ignored unreadable archive " + this.archiveFile + ": " + messageOf(error))
+      }
+
+      const history = mergeEvents(archiveEvents, events)
+      this.archiveThroughSeq = archiveEvents.length ? archiveEvents[archiveEvents.length - 1].seq : 0
+      this.activeNeedsArchiveCleanup = events.some((event) => event.seq <= this.archiveThroughSeq)
+
+      if (!snapshot && archiveUnavailable && (history.length === 0 || history[0].seq !== 1)) {
+        throw new Error(
+          "cannot recover board " + this.boardID +
+            ": the event log is incomplete and its archive is unreadable, with no snapshot to recover from",
+        )
+      }
+
       let board: Board
       let paused: string | undefined
       let blocked = !!corruptReason
       let repairs: ReturnType<typeof recover>["repairs"] = []
 
-      if (events.length === 0 && !snapshot) {
+      if (history.length === 0 && !snapshot) {
         if (snapshotError) {
           throw new Error(
             "cannot recover board " + this.boardID + ": snapshot is unreadable and the event log is empty: " +
@@ -586,6 +734,9 @@ export class BoardStore {
         }
         if (corruptReason) {
           throw new Error("cannot recover board " + this.boardID + ": " + corruptReason)
+        }
+        if (archiveUnavailable) {
+          throw new Error("cannot recover board " + this.boardID + ": the event log archive is unreadable")
         }
         const event: KabanEvent = {
           type: "board.created",
@@ -601,14 +752,14 @@ export class BoardStore {
         }
         board = reduce(undefined, event)
         await this.log.append(event)
-        events.push(event)
-      } else if (events.length === 0 && snapshot) {
+        history.push(event)
+      } else if (history.length === 0 && snapshot) {
         board = snapshot
         paused = corruptReason ?? "snapshot exists but the event log is empty"
         blocked = true
         warnings.push(paused)
       } else {
-        const result = recover(events, snapshot, this.now())
+        const result = recover(history, snapshot, this.now())
         board = result.board
         warnings.push(...result.warnings)
         if (result.paused) {
@@ -656,12 +807,13 @@ export class BoardStore {
           }
           board = reduce(board, event)
           await this.log.append(event)
-          events.push(event)
+          history.push(event)
         }
       }
 
       this.current = board
-      this.events = events
+      this.events = history
+      this.archiveEvents = archiveEvents
       this.corrupt = blocked
       this.lastSnapshotSeq = snapshot?.last_seq ?? 0
       this.lastSnapshotAt = this.now()

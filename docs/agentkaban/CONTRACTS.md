@@ -109,9 +109,9 @@ export class BoardStore {
   get state(): Board
   open(): Promise<{ board: Board; warnings: string[] }>
   append(input: EventInput): Promise<KabanEvent>          // assigns seq + at, fsyncs, reduces
-  appendMany(inputs: EventInput[]): Promise<KabanEvent[]>
+  appendMany(inputs: EventInput[]): Promise<KabanEvent[]> // one buffered log write + one fsync
   readEvents(cursor?: number, limit?: number): Promise<{ events: KabanEvent[]; next?: number }> // page clamp: 200
-  readAllEvents(): Promise<KabanEvent[]> // complete in-memory history after queued appends
+  readAllEvents(): Promise<KabanEvent[]>                    // complete in-memory history, incl. archive
   logTail(taskID: string, lines?: number): Promise<string>
   writeArtifact(taskID: string, name: string, content: string): Promise<string> // returns project-relative ref
   artifactRef(taskID: string, name: string): string
@@ -124,17 +124,27 @@ export class BoardStore {
 ```
 
 - Location: `<project>/.agentkaban/boards/<boardID>/`
-  with `events.jsonl`, `snapshot.json`, `artifacts/`, `logs/<task>.tail`, `board.md`,
-  `board.lock`.
+  with `events.jsonl`, `events.archive.jsonl`, `snapshot.json`, `artifacts/`,
+  `logs/<task>.tail`, `board.md`, `board.lock`.
 - Single in-process write queue. Windows retry for snapshot rename. `board.lock` only
   stops a second server process from owning the board.
 - `readEvents` is the UI paging contract and clamps a page to 200 events. `readAllEvents`
-  returns the complete in-memory history after queued appends drain; `kaban_get` and
-  `taskView` use it so older task events are not hidden by the page clamp.
-- Snapshot every 50 events or 30 seconds, whichever is first. Export `board.md` on change
-  (best effort; failure is a warning, not a board failure).
-- `open()` creates the board (via `board.created`) when the log is empty, using the
-  lead session id and directory passed to the constructor.
+  returns the complete in-memory history (archive + active) after queued appends drain;
+  `kaban_get` and `taskView` use it so older task events are not hidden by the page clamp.
+- Snapshot every 50 events or 30 seconds, whichever is first. Export `board.md` on change,
+  debounced by 250 ms; `snapshot()`, `exportMarkdown()`, `flush()`, and `close()` flush it
+  deterministically (best effort; failure is a warning, not a board failure).
+- After a snapshot at seq S is durable, accumulated events `<= S` are moved from
+  `events.jsonl` to `events.archive.jsonl` once at least 200 of them are pending. The
+  archive is written atomically first and the active log is then replaced atomically, so
+  a crash can only duplicate events (deduped on open), never lose them. Recovery uses the
+  snapshot plus the active tail; history reads merge archive + active.
+- The archive keeps the newest 5000 entries (`archiveMaxEntries`); older history is
+  dropped because the snapshot already represents that state. This bounds retention at
+  the cost of not being able to replay very old events. `open()` creates the board (via
+  `board.created`) when the log and archive are empty, using the lead session id and
+  directory passed to the constructor; an unreadable archive without a snapshot fails
+  loudly instead of resetting the board.
 
 ### `src/engine/locks.ts`
 
