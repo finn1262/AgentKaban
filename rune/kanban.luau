@@ -18,7 +18,13 @@ local ui = require("@opencode/ui")
 local kanban = {}
 
 local WIDE_MIN_WIDTH = 760
-local LANE_WIDTH = 300
+-- Fixed lane geometry. The lane stays inside the brief's 310-320 point
+-- window; cards fill the 292-point content column and never drift wider.
+local LANE_WIDTH = 312
+local LANE_PAD = 10
+local CARD_WIDTH = LANE_WIDTH - LANE_PAD * 2 - 2
+local LANE_GAP = 14
+local NARROW_MAX_WIDTH = 560
 local HISTORY_LIMIT = 40
 
 local STATUS_WORD = {
@@ -41,6 +47,18 @@ local STATUS_COLOR = {
     cancelled = "text-weaker",
 }
 
+-- Fill tokens for the card's left rail and progress fill. Cancelled and
+-- pending stay quiet so history does not compete with live work.
+local STATUS_ACCENT = {
+    pending = "surface-4",
+    ready = "status-info",
+    running = "accent",
+    waiting_lead = "status-warning",
+    done = "status-success",
+    failed = "status-danger",
+    cancelled = "surface-4",
+}
+
 -- Lane order and status membership are part of the panel contract. The keys
 -- are explicit so preview and test hooks can find column-waiting_lead etc.
 local LANES: { any } = {
@@ -50,6 +68,8 @@ local LANES: { any } = {
         label = "Needs you",
         hint = "waiting on you",
         tone = "status-warning",
+        tint = "status-warning-bg",
+        empty = "No decisions are waiting on the lead.",
         statuses = { waiting_lead = true },
         history = false,
     },
@@ -59,6 +79,8 @@ local LANES: { any } = {
         label = "Running",
         hint = "in flight",
         tone = "accent",
+        tint = "accent-subtle",
+        empty = "Nothing is in flight right now.",
         statuses = { running = true },
         history = false,
     },
@@ -68,6 +90,8 @@ local LANES: { any } = {
         label = "Queued",
         hint = "ready to start",
         tone = "status-info",
+        tint = "status-info-bg",
+        empty = "No queued or ready work.",
         statuses = { ready = true, pending = true },
         history = false,
     },
@@ -77,6 +101,8 @@ local LANES: { any } = {
         label = "Done",
         hint = "shipped",
         tone = "status-success",
+        tint = "status-success-bg",
+        empty = "No finished tasks yet.",
         statuses = { done = true },
         history = true,
     },
@@ -86,6 +112,8 @@ local LANES: { any } = {
         label = "Failed",
         hint = "needs attention",
         tone = "status-danger",
+        tint = "status-danger-bg",
+        empty = "No failures to review.",
         statuses = { failed = true, cancelled = true },
         history = true,
     },
@@ -155,6 +183,11 @@ end
 local function statusColor(status: any): string
     local key = asString(status)
     return STATUS_COLOR[key] or "text-weaker"
+end
+
+local function statusAccent(status: any): string
+    local key = asString(status)
+    return STATUS_ACCENT[key] or "surface-4"
 end
 
 local function countStatus(board: any, status: string): number
@@ -269,12 +302,13 @@ local function relativeTime(value: any): string
     return "earlier"
 end
 
-local function progressBar(percent: number, thickness: number): UiNode
+local function progressBar(percent: number, thickness: number, tone: string?): UiNode
     local value = clampPercent(percent) or 0
     local rest = 100 - value
+    local fill = tone or "accent"
     local pieces: { UiNode } = {}
     if value > 0 then
-        table.insert(pieces, ui.box({ grow = value, h = "full", fill = "accent", radius = 2 }))
+        table.insert(pieces, ui.box({ grow = value, h = "full", fill = fill, radius = 2 }))
     end
     if rest > 0 then
         table.insert(pieces, ui.box({ grow = rest, h = "full", fill = "surface-4", radius = 2 }))
@@ -321,8 +355,14 @@ local function compareEntries(a: any, b: any): boolean
     return asString(a.board.id) < asString(b.board.id)
 end
 
+local function shortName(value: any, maxLen: number): string
+    local s = asString(value)
+    if #s <= maxLen then return s end
+    return string.sub(s, 1, maxLen - 3) .. "..."
+end
+
 local function sessionLabel(board: any): string
-    local parts: { string } = { boardName(board) }
+    local parts: { string } = { shortName(boardName(board), 26) }
     local running = boardRunning(board)
     local waiting = boardWaiting(board)
     if running > 0 then table.insert(parts, tostring(running) .. " running") end
@@ -333,25 +373,34 @@ end
 
 -- ------------------------------------------------------------- blocks ---
 
+local function boardTone(board: any): string
+    local status = asString(board.status)
+    if status == "paused" then return "status-warning" end
+    if status == "archived" then return "status-danger" end
+    if status == "active" then return "status-success" end
+    return "surface-4"
+end
+
 local function boardChip(board: any): UiNode
     return ui.row({
         align = "center",
         gap = 4,
-        px = 5,
-        py = 1,
+        px = 6,
+        py = 2,
         radius = 4,
         fill = "surface-3",
         shrink = true,
         minW = 0,
-        help = asString(board.directory),
+        help = boardLabel(board) .. " board for " .. asString(board.directory),
     }, {
+        ui.box({ w = 5, minW = 5, h = 5, radius = 3, fill = boardTone(board) }),
         ui.text(boardName(board), {
             size = 10,
             color = "text-weak",
             truncate = true,
             shrink = true,
             minW = 0,
-            maxW = 110,
+            maxW = 100,
         }),
         ui.text(shortID(board.id), {
             size = 9,
@@ -373,6 +422,7 @@ local function card(env: any, v: View, entry: any): UiNode
     local priority = tonumber(task.priority) or 0
     local progress = task.progress
     local dim = status == "done" or status == "cancelled"
+    local accent = statusAccent(status)
 
     local top: { UiNode } = {
         ui.text(taskID, {
@@ -387,40 +437,43 @@ local function card(env: any, v: View, entry: any): UiNode
     if priority > 0 then
         table.insert(top, ui.badge({ text = "priority " .. tostring(priority) }))
     end
-    if task.risk == "high" then
-        table.insert(top, ui.text("high risk", {
-            size = 10,
-            color = "status-danger",
-            noWrap = true,
-        }))
-    end
 
     local meta: { UiNode } = {
-        ui.text("@" .. agentName(agents, task.agent), {
-            size = 11,
-            color = "text-weak",
-            truncate = true,
-            shrink = true,
-            minW = 0,
-            maxW = 150,
-        }),
+        ui.box({ w = 5, minW = 5, h = 5, radius = 3, fill = accent }),
         ui.text(statusWord(status), {
             size = 11,
             weight = "medium",
             color = statusColor(status),
             noWrap = true,
         }),
+        ui.text("@" .. agentName(agents, task.agent), {
+            size = 11,
+            color = "text-weak",
+            truncate = true,
+            shrink = true,
+            minW = 0,
+            maxW = 140,
+        }),
     }
     local attempt = tonumber(task.attempt)
     if attempt ~= nil and attempt > 1 then
         table.insert(meta, ui.badge({ text = "attempt " .. tostring(attempt) }))
     end
+    if task.risk == "high" then
+        table.insert(meta, ui.text("high risk", {
+            size = 10,
+            weight = "medium",
+            color = "status-danger",
+            noWrap = true,
+        }))
+    end
 
     local children: { UiNode } = {
-        ui.row({ w = "full", align = "center", gap = 6, wrap = true }, top),
+        ui.row({ w = "full", align = "center", gap = 6, wrap = false }, top),
         ui.text(title, {
             size = 13,
             weight = "semibold",
+            lineHeight = 17,
             color = if dim then "text-weak" else "text-strong",
             wrap = true,
             selectable = true,
@@ -441,6 +494,7 @@ local function card(env: any, v: View, entry: any): UiNode
     if type(progress) == "table" then
         local percent = clampPercent(progress.percent)
         local summary = asString(progress.summary)
+        local progressChildren: { UiNode } = {}
         if summary ~= "" then
             local summaryRow: { UiNode } = {
                 ui.text(summary, {
@@ -461,12 +515,17 @@ local function card(env: any, v: View, entry: any): UiNode
                     noWrap = true,
                 }))
             end
-            table.insert(children, ui.row({ w = "full", align = "center", gap = 6 }, summaryRow))
+            table.insert(progressChildren, ui.row({ w = "full", align = "center", gap = 6 }, summaryRow))
         end
         if percent ~= nil then
-            table.insert(children, progressBar(percent, 3))
+            table.insert(progressChildren, progressBar(percent, 3, accent))
+        end
+        if #progressChildren > 0 then
+            table.insert(children, ui.col({ w = "full", gap = 4 }, progressChildren))
         end
     end
+
+    table.insert(children, ui.divider({ w = "full" }))
 
     local footer: { UiNode } = {}
     local deps = stringList(task.depends_on)
@@ -478,10 +537,12 @@ local function card(env: any, v: View, entry: any): UiNode
             truncate = true,
             shrink = true,
             minW = 0,
+            grow = 1,
             help = "Depends on " .. joined,
         }))
+    else
+        table.insert(footer, ui.spacer({ grow = 1, minW = 4 }))
     end
-    table.insert(footer, ui.spacer({ grow = 1, minW = 4 }))
     local updated = task.updated_at
     if updated == nil and type(progress) == "table" then updated = progress.updated_at end
     if updated == nil then updated = task.created_at end
@@ -494,20 +555,30 @@ local function card(env: any, v: View, entry: any): UiNode
             help = if updated ~= nil then absoluteTime(updated) else nil,
         }
     ))
+    table.insert(footer, ui.text("Open", {
+        size = 10,
+        weight = "medium",
+        color = "text-weaker",
+        hoverGroupColor = "text-interactive",
+        noWrap = true,
+        help = "Open this task in the specific session view",
+    }))
     table.insert(children, ui.row({ w = "full", align = "center", gap = 6, wrap = false }, footer))
 
-    local label = taskID .. " " .. title .. ", " .. statusWord(status)
-    return ui.col({
+    local label = taskID .. " " .. title .. ", " .. statusWord(status) .. ", " .. boardName(board)
+    return ui.row({
         key = "kanban-" .. boardID .. "-" .. taskID,
         w = "full",
-        gap = 6,
-        pad = 10,
+        align = "stretch",
+        gap = 0,
         radius = 6,
         fill = "surface-2",
         border = "border-weak",
         borderWidth = 1,
         hover = "surface-hover",
+        hoverGroup = true,
         clip = true,
+        cursor = "pointer",
         role = "button",
         focusable = true,
         label = label,
@@ -515,25 +586,41 @@ local function card(env: any, v: View, entry: any): UiNode
         onPress = v:Handler(function()
             env.openTask(boardID, taskID)
         end),
-    }, children)
+    }, {
+        ui.box({ w = 3, minW = 3, h = "full", fill = accent }),
+        ui.col({ grow = 1, shrink = true, minW = 0, gap = 8, pad = 10 }, children),
+    })
+end
+
+local function laneCount(count: number, lane: any): UiNode
+    local active = count > 0
+    return ui.row({
+        align = "center",
+        px = 6,
+        py = 1,
+        radius = 4,
+        fill = if active then lane.tint else "surface-2",
+        shrink = true,
+    }, {
+        ui.text(tostring(count), {
+            size = 10,
+            weight = "semibold",
+            color = if active then lane.tone else "text-weaker",
+            tabular = true,
+            noWrap = true,
+        }),
+    })
 end
 
 local function laneHeader(lane: any, count: number): UiNode
-    return ui.row({ w = "full", align = "center", gap = 6 }, {
-        ui.box({
-            w = 3,
-            minW = 3,
-            h = 16,
-            fill = lane.tone,
-            radius = 2,
-        }),
+    return ui.row({ w = "full", align = "center", gap = 8 }, {
         ui.text(lane.label, {
             size = 12,
             weight = "semibold",
             color = "text-strong",
             noWrap = true,
         }),
-        ui.badge({ text = tostring(count) }),
+        laneCount(count, lane),
         ui.spacer({ grow = 1, minW = 4 }),
         ui.text(lane.hint, {
             size = 10,
@@ -542,6 +629,33 @@ local function laneHeader(lane: any, count: number): UiNode
             truncate = true,
             shrink = true,
             minW = 0,
+        }),
+    })
+end
+
+-- A dim inset callout instead of a bare line: the lane keeps its frame and
+-- reads as intentionally empty rather than broken.
+local function emptyLane(lane: any): UiNode
+    return ui.col({
+        w = "full",
+        gap = 3,
+        pad = 14,
+        radius = 6,
+        fill = "surface-2",
+        border = "border-weak",
+        borderWidth = 1,
+        center = true,
+    }, {
+        ui.text("Nothing here", {
+            size = 11,
+            weight = "medium",
+            color = "text-weak",
+        }),
+        ui.text(lane.empty, {
+            size = 10,
+            color = "text-weaker",
+            wrap = true,
+            textAlign = "center",
         }),
     })
 end
@@ -560,10 +674,7 @@ local function laneNode(lane: any, entries: { any }, env: any, v: View, wide: bo
 
     local cards: { UiNode } = {}
     if count == 0 then
-        table.insert(cards, ui.text("Nothing here", {
-            size = 11,
-            color = "text-weaker",
-        }))
+        table.insert(cards, emptyLane(lane))
     else
         for _, entry in ipairs(shown) do
             table.insert(cards, card(env, v, entry))
@@ -577,35 +688,39 @@ local function laneNode(lane: any, entries: { any }, env: any, v: View, wide: bo
     end
 
     local list = ui.col({
-        w = "full",
+        w = if wide then CARD_WIDTH else "full",
         gap = 8,
         grow = if wide then 1 else nil,
         shrink = true,
         minH = 0,
         scrollY = wide,
+        pr = if wide then 2 else nil,
         pb = if wide then 4 else nil,
     }, cards)
 
     return ui.col({
         key = lane.key,
         w = if wide then LANE_WIDTH else "full",
+        maxW = if wide then nil else NARROW_MAX_WIDTH,
         shrink = if wide then false else true,
         h = if wide then "full" else nil,
         minH = 0,
-        gap = 8,
-        pad = 10,
+        gap = 10,
+        pad = LANE_PAD,
         radius = 8,
         fill = "surface-1",
         border = "border-weak",
         borderWidth = 1,
         clip = true,
     }, {
+        ui.box({ w = "full", h = 3, minH = 3, fill = lane.tone, radius = 2 }),
         laneHeader(lane, count),
         list,
     })
 end
 
-local function sessionsStrip(boards: { any }, env: any, v: View, narrow: boolean): UiNode
+local function sessionsStrip(boards: { any }, env: any, v: View, narrow: boolean, sessionID: any): UiNode
+    local currentID = asString(sessionID)
     local children: { UiNode } = {
         ui.text("Sessions", {
             size = 11,
@@ -621,12 +736,18 @@ local function sessionsStrip(boards: { any }, env: any, v: View, narrow: boolean
     }
     for _, board in ipairs(boards) do
         local boardID = asString(board.id)
+        local current = currentID ~= "" and boardID == currentID
+        local label = sessionLabel(board)
+        if current then label = "current . " .. label end
+        local help = boardLabel(board) .. " board for " .. asString(board.directory)
+        if current then help = "This session's board. " .. help end
         table.insert(children, ui.button({
             key = "session-chip-" .. boardID,
-            text = sessionLabel(board),
+            text = label,
             size = "small",
-            variant = "ghost",
-            help = boardLabel(board) .. " board for " .. asString(board.directory),
+            variant = if current then "outline" else "ghost",
+            pressed = current,
+            help = help,
             onPress = v:Handler(function()
                 env.openBoard(boardID)
             end),
@@ -636,9 +757,10 @@ local function sessionsStrip(boards: { any }, env: any, v: View, narrow: boolean
         key = "sessions-strip",
         w = "full",
         align = "center",
-        gap = 6,
+        gap = 8,
         px = 16,
         pt = 12,
+        pb = 2,
         wrap = narrow,
         scrollX = not narrow,
     }, children)
@@ -651,18 +773,28 @@ local function failureLine(count: number): UiNode
     else
         message = tostring(count) .. " session boards could not be read."
     end
-    return ui.row({ w = "full", align = "center", gap = 6, px = 16 }, {
-        ui.box({
-            w = 3,
-            minW = 3,
-            h = 14,
-            fill = "status-warning",
-            radius = 2,
-        }),
-        ui.text(message, {
-            size = 11,
-            color = "status-warning",
-            wrap = true,
+    return ui.col({ w = "full", px = 16 }, {
+        ui.row({
+            w = "full",
+            align = "center",
+            gap = 8,
+            px = 10,
+            py = 6,
+            radius = 6,
+            fill = "status-warning-bg",
+        }, {
+            ui.box({
+                w = 3,
+                minW = 3,
+                h = 14,
+                fill = "status-warning",
+                radius = 2,
+            }),
+            ui.text(message, {
+                size = 11,
+                color = "status-warning",
+                wrap = true,
+            }),
         }),
     })
 end
@@ -682,17 +814,30 @@ local function emptyState(archivedCount: number): UiNode
         px = 16,
         pb = 20,
     }, {
-        ui.text("No sessions on the board", {
-            size = 14,
-            weight = "semibold",
-            color = "text-strong",
-        }),
-        ui.text(guidance, {
-            size = 12,
-            color = "text-weak",
-            wrap = true,
-            textAlign = "center",
-            maxW = 460,
+        ui.col({
+            w = "full",
+            maxW = 480,
+            gap = 8,
+            pad = 28,
+            radius = 8,
+            fill = "surface-1",
+            border = "border-weak",
+            borderWidth = 1,
+            center = true,
+        }, {
+            ui.icon("status", { size = 20, color = "icon-weaker" }),
+            ui.text("No sessions on the board", {
+                size = 14,
+                weight = "semibold",
+                color = "text-strong",
+            }),
+            ui.text(guidance, {
+                size = 12,
+                color = "text-weak",
+                wrap = true,
+                textAlign = "center",
+                maxW = 420,
+            }),
         }),
     })
 end
@@ -753,7 +898,7 @@ function kanban.render(env: any, v: View, props: PanelProps): UiNode
         table.sort(grouped[lane.id], compareEntries)
     end
 
-    local nodes: { UiNode } = { sessionsStrip(boards, env, v, not wide) }
+    local nodes: { UiNode } = { sessionsStrip(boards, env, v, not wide, props.sessionId) }
     local failures = envNumber(env.allFailures)
     if failures > 0 then
         table.insert(nodes, failureLine(failures))
@@ -769,7 +914,7 @@ function kanban.render(env: any, v: View, props: PanelProps): UiNode
             w = "full",
             grow = 1,
             minH = 0,
-            gap = 12,
+            gap = LANE_GAP,
             px = 16,
             pb = 16,
             scrollX = true,
@@ -792,9 +937,10 @@ function kanban.render(env: any, v: View, props: PanelProps): UiNode
     table.insert(nodes, ui.col({
         key = "kanban-lanes",
         w = "full",
-        gap = 12,
+        gap = LANE_GAP,
         px = 16,
         pb = 20,
+        align = "center",
     }, lanes))
     return ui.col({
         key = "kanban-all",
