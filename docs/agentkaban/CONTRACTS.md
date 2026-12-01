@@ -374,6 +374,19 @@ rpcAnswer, rpcRetry, rpcCancel, rpcHalt, rpcResume, rpcSetPreset, summary,
 sessionIdle, leadIdle, compactionDigest, onChanged`.
 No other module should implement orchestration.
 
+### Multi-window and read-only boards
+
+- Discovery reads `snapshot.json` before opening a board. A board whose snapshot says
+  `status: "archived"` is never opened or locked at startup.
+- When another process holds `board.lock`, or the board is archived, `boards()` exposes a
+  snapshot-only summary with optional `readOnly: true` and `ownerPid`. No lock is taken.
+- `boardView()` falls back to the snapshot when no runtime is loaded: `config`, `tasks` and
+  `critical_path` come from the snapshot, `events` and `locks` are empty, and
+  `board.readOnly` is true. `taskView()` serves the snapshot task with no events; `events()`
+  returns an empty page. Mutating actions fail with a read-only error because no lock is held.
+- Snapshot views can lag the owning process by up to the last snapshot interval. They are
+  informational; the owning process remains the only writer.
+
 ### Plugin entry
 
 `src/plugin/index.ts`:

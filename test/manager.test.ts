@@ -1,11 +1,13 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
+import { presetConfig } from "../src/core/config"
 import { KabanManager } from "../src/engine/manager"
 import { createVerifierRunner } from "../src/engine/verifier"
 import type { AgentCatalog, AgentDescriptor, CommandResult, SessionHost } from "../src/core/ports"
-import type { Result } from "../src/core/types"
+import type { Board, Result, Task } from "../src/core/types"
+import { writeSnapshot } from "../src/store/snapshot"
 
 const LEAD = "lead-session"
 
@@ -83,10 +85,16 @@ afterEach(async () => {
 })
 
 async function setup(
-  options: { verifier?: () => Promise<CommandResult>; clock?: FakeClock; agents?: AgentCatalog } = {},
+  options: {
+    verifier?: () => Promise<CommandResult>
+    clock?: FakeClock
+    agents?: AgentCatalog
+    prepare?: (root: string) => Promise<void>
+  } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agentkaban-manager-"))
   roots.push(root)
+  if (options.prepare) await options.prepare(root)
   const clock = options.clock ?? new FakeClock()
   const sessions = new FakeSessions()
   const verifier = options.verifier
@@ -101,6 +109,62 @@ async function setup(
   })
   await manager.start()
   return { root, manager, sessions, clock }
+}
+
+function snapshotTask(overrides: Partial<Task> = {}): Task {
+  return {
+    id: "T-1",
+    title: "Snapshot task",
+    goal: "inspect the snapshot",
+    context_refs: [],
+    accept: [],
+    depends_on: [],
+    touches: { read: [], write: [] },
+    agent: "build",
+    isolation: "shared",
+    autonomy: "assume",
+    priority: 2,
+    budget: {},
+    review: "none",
+    risk: "normal",
+    status: "ready",
+    attempt: 0,
+    created_at: 1_000,
+    updated_at: 2_000,
+    version: 2,
+    ...overrides,
+  }
+}
+
+function snapshotBoard(id: string, directory: string, overrides: Partial<Board> = {}): Board {
+  const task = snapshotTask()
+  return {
+    id,
+    directory,
+    status: "active",
+    preset: "balanced",
+    config: presetConfig("balanced"),
+    tasks: { [task.id]: task },
+    next_task: 2,
+    last_seq: 4,
+    budget: { tokens: 10, cost_usd: 0.1, tasks: 1 },
+    counters: { window_started_at: 1_000, window_tasks: 1 },
+    created_at: 1_000,
+    updated_at: 2_000,
+    ...overrides,
+  }
+}
+
+async function writeBoardSnapshot(root: string, board: Board): Promise<string> {
+  const directory = join(root, ".agentkaban", "boards", board.id)
+  await mkdir(directory, { recursive: true })
+  await writeSnapshot(join(directory, "snapshot.json"), board)
+  return directory
+}
+
+async function writeBoardLock(directory: string, boardID: string, pid = process.pid): Promise<void> {
+  const record = { pid, token: "test-token", board: boardID, acquired_at: 1_000 }
+  await writeFile(join(directory, "board.lock"), JSON.stringify(record) + "\n", "utf8")
 }
 
 describe("KabanManager", () => {
@@ -435,5 +499,104 @@ describe("KabanManager", () => {
     expect(board.tasks[0].status).toBe("waiting_lead")
     expect(board.tasks[0].waiting_reason).toBe("lease_expired")
     await manager.dispose()
+  })
+
+  it("lists an archived board from its snapshot without opening it", async () => {
+    let boardDirectory = ""
+    const { root, manager } = await setup({
+      prepare: async (root) => {
+        boardDirectory = await writeBoardSnapshot(
+          root,
+          snapshotBoard("archived-board", root, { status: "archived", archived_at: 3_000 }),
+        )
+      },
+    })
+
+    const summary = (await manager.boards(root)).find((board) => board.id === "archived-board")
+    expect(summary).toMatchObject({ id: "archived-board", status: "archived", readOnly: true })
+    // Opening the store would create board.md; snapshot-only discovery must not do that.
+    await expect(access(join(boardDirectory, "board.md"))).rejects.toThrow()
+
+    const detail = await manager.boardView("archived-board")
+    expect(detail.board).toMatchObject({ id: "archived-board", status: "archived", readOnly: true })
+    expect(detail.tasks.map((task) => task.id)).toEqual(["T-1"])
+    expect(detail.events).toEqual([])
+    expect(detail.locks).toEqual([])
+    expect(detail.critical_path).toEqual(["T-1"])
+    await expect(manager.rpcAnswer("archived-board", "T-1", "yes")).rejects.toThrow(/read-only/)
+    await expect(manager.delegate("archived-board", { tasks: [{ title: "New", goal: "Do it" }] })).rejects.toThrow(
+      /read-only/,
+    )
+  })
+
+  it("lists a locked board as read-only and serves its snapshot without taking the lock", async () => {
+    let boardDirectory = ""
+    const catalogAgents: AgentDescriptor[] = [
+      { id: "build", name: "Build", mode: "subagent", hidden: false },
+    ]
+    const { root, manager } = await setup({
+      agents: { list: () => catalogAgents },
+      prepare: async (root) => {
+        boardDirectory = await writeBoardSnapshot(root, snapshotBoard("locked-board", root))
+        await writeBoardLock(boardDirectory, "locked-board")
+      },
+    })
+
+    const summary = (await manager.boards(root)).find((board) => board.id === "locked-board")
+    expect(summary).toMatchObject({
+      id: "locked-board",
+      status: "active",
+      readOnly: true,
+      ownerPid: process.pid,
+    })
+
+    const detail = await manager.boardView("locked-board")
+    expect(detail.board).toMatchObject({ id: "locked-board", readOnly: true, ownerPid: process.pid })
+    expect(detail.tasks.map((task) => task.id)).toEqual(["T-1"])
+    expect(detail.agents).toEqual(catalogAgents)
+    expect(detail.events).toEqual([])
+    expect(detail.locks).toEqual([])
+    expect(await manager.taskView("locked-board", "T-1")).toMatchObject({
+      task: { id: "T-1" },
+      events: [],
+    })
+    expect(await manager.events("locked-board")).toEqual({ events: [] })
+
+    await expect(manager.rpcAnswer("locked-board", "T-1", "yes")).rejects.toThrow(/read-only/)
+    await expect(manager.rpcHalt("locked-board")).rejects.toThrow(/read-only/)
+    await expect(manager.delegate("locked-board", { tasks: [{ title: "New", goal: "Do it" }] })).rejects.toThrow(
+      /read-only/,
+    )
+  })
+
+  it("rejects mutating actions on a board this process archived", async () => {
+    const { manager } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "Archive me", goal: "Do it", review: "none" }] })
+    await manager.leadGone(LEAD)
+
+    const summary = (await manager.boards()).find((board) => board.id === LEAD)
+    expect(summary).toMatchObject({ status: "archived", readOnly: true })
+    await expect(manager.halt(LEAD, { reason: "late" })).rejects.toThrow(/archived and read-only/)
+    await expect(manager.answer(LEAD, { task: "T-1", answer: "late" })).rejects.toThrow(/archived and read-only/)
+    await expect(manager.rpcSetPreset(LEAD, "strict")).rejects.toThrow(/archived and read-only/)
+  })
+
+  it("does not let a corrupt snapshot break discovery of other boards", async () => {
+    const { root, manager } = await setup({
+      prepare: async (root) => {
+        const corrupt = join(root, ".agentkaban", "boards", "corrupt-board")
+        await mkdir(corrupt, { recursive: true })
+        await writeFile(join(corrupt, "snapshot.json"), "{ not json", "utf8")
+        await writeBoardSnapshot(
+          root,
+          snapshotBoard("archived-board", root, { status: "archived", archived_at: 3_000 }),
+        )
+      },
+    })
+
+    const summaries = await manager.boards(root)
+    expect(summaries.map((board) => board.id)).toContain("archived-board")
+    expect(summaries.some((board) => board.id === "corrupt-board")).toBe(false)
+    await expect(manager.boardView("corrupt-board")).rejects.toThrow(/no AgentKaban board/)
   })
 })

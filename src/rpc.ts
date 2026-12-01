@@ -89,6 +89,8 @@ const summarySchema: Json = object(
     eventCount: number,
     pausedReason: string,
     archivedAt: number,
+    readOnly: boolean,
+    ownerPid: number,
   },
   ["id", "directory", "project", "status", "preset", "counts", "running", "waitingLead", "createdAt", "updatedAt"],
   true,
@@ -199,6 +201,10 @@ export interface BoardSummaryView {
   eventCount: number
   pausedReason?: string
   archivedAt?: number
+  /** True when this board is archived or was read from a snapshot without being opened. */
+  readOnly?: boolean
+  /** Process holding the board lock when another window owns it. */
+  ownerPid?: number
 }
 
 export interface EventView {
