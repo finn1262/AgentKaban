@@ -1,9 +1,30 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { presetConfig } from "../src/core/config"
 import type { KabanEvent } from "../src/core/events"
 import { EventLog, LogCorruptError } from "../src/store/log"
+
+const io = vi.hoisted(() => ({ opens: 0, syncs: 0 }))
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>()
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await actual.open(...args)
+      io.opens += 1
+      return {
+        writeFile: (...writeArgs: Parameters<typeof handle.writeFile>) => handle.writeFile(...writeArgs),
+        sync: async (): Promise<void> => {
+          io.syncs += 1
+          await handle.sync()
+        },
+        close: (): Promise<void> => handle.close(),
+      } as Awaited<ReturnType<typeof actual.open>>
+    },
+  }
+})
 
 const TMP_ROOT = join(process.cwd(), "test", ".tmp")
 const CREATED_AT = 1_700_000_000_000
@@ -161,6 +182,49 @@ describe("EventLog", () => {
     const text = await readFile(file, "utf8")
     expect(text.endsWith("\n")).toBe(true)
     expect(text.split("\n").filter((line) => line.length > 0)).toHaveLength(events.length)
+  })
+
+  it("writes appendMany as one buffered open and one fsync", async () => {
+    const log = new EventLog(file)
+    const events = [boardCreated(1), note(2), note(3)]
+    const opensBefore = io.opens
+    const syncsBefore = io.syncs
+
+    await log.appendMany(events)
+
+    expect(io.opens - opensBefore).toBe(1)
+    expect(io.syncs - syncsBefore).toBe(1)
+    expect((await log.readAll()).events).toEqual(events)
+
+    const text = await readFile(file, "utf8")
+    expect(text.endsWith("\n")).toBe(true)
+    expect(text.split("\n").filter((line) => line.length > 0)).toHaveLength(3)
+  })
+
+  it("treats an empty appendMany batch as a no-op", async () => {
+    const log = new EventLog(file)
+    const opensBefore = io.opens
+    const syncsBefore = io.syncs
+
+    await log.appendMany([])
+
+    expect(io.opens).toBe(opensBefore)
+    expect(io.syncs).toBe(syncsBefore)
+    await expect(readFile(file, "utf8")).rejects.toMatchObject({ code: "ENOENT" })
+  })
+
+  it("replaceAll atomically swaps the log and can empty it", async () => {
+    const log = new EventLog(file)
+    await log.appendMany([boardCreated(1), note(2)])
+
+    await log.replaceAll([note(5)])
+    expect((await log.readAll()).events).toEqual([note(5)])
+    expect((await readdir(dir)).filter((name) => name.includes(".tmp"))).toEqual([])
+
+    await log.replaceAll([])
+    expect((await log.readAll()).events).toEqual([])
+    expect(await readFile(file, "utf8")).toBe("")
+    expect((await readdir(dir)).filter((name) => name.includes(".tmp"))).toEqual([])
   })
 
   it("close waits for pending appends", async () => {

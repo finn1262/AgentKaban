@@ -1,6 +1,33 @@
-import { mkdir, open, readFile } from "node:fs/promises"
-import { dirname } from "node:path"
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises"
+import type { FileHandle } from "node:fs/promises"
+import { basename, dirname, join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { KNOWN_EVENT_TYPES, isKabanEvent, type KabanEvent } from "../core/events"
+
+const RENAME_ATTEMPTS = 8
+const RENAME_RETRY_MS = 10
+const RETRYABLE_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES", "ENOTEMPTY"])
+
+let tempCounter = 0
+
+const errorCode = (error: unknown): string | undefined => {
+  if (!error || typeof error !== "object" || !("code" in error)) return undefined
+  const code = (error as { code?: unknown }).code
+  return typeof code === "string" ? code : undefined
+}
+
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; attempt < RENAME_ATTEMPTS; attempt += 1) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      const code = errorCode(error)
+      if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt === RENAME_ATTEMPTS - 1) throw error
+      await delay(RENAME_RETRY_MS * (attempt + 1))
+    }
+  }
+}
 
 export class LogCorruptError extends Error {
   readonly line?: number
@@ -19,7 +46,8 @@ export interface ReadLogResult {
 }
 
 /**
- * Append-only JSONL event log. One event per line, fsynced on every append.
+ * Append-only JSONL event log. One event per line. `appendMany` writes the whole
+ * batch with one open/write/fsync so callers do not pay per-event I/O.
  * Reads fail closed on corruption; only an unterminated final line is tolerated
  * (it is dropped as a truncated write).
  */
@@ -87,7 +115,31 @@ export class EventLog {
    * interleave partial lines. Each append opens, writes one line, fsyncs, closes.
    */
   append(event: KabanEvent): Promise<void> {
-    const next = this.queue.then(() => this.writeLine(event))
+    return this.appendMany([event])
+  }
+
+  /**
+   * Append a batch with one open, one buffered write and one fsync. An empty batch
+   * is a no-op and does not touch the file.
+   */
+  appendMany(events: KabanEvent[]): Promise<void> {
+    if (!Array.isArray(events)) return Promise.reject(new Error("EventLog.appendMany requires an array of events"))
+    if (events.length === 0) return Promise.resolve()
+    const next = this.queue.then(() => this.writeLines(events))
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
+  /**
+   * Atomically replace the whole log with `events` (temp file -> fsync -> rename).
+   * Used by snapshot-based archive rotation to trim the active tail in one step.
+   */
+  replaceAll(events: KabanEvent[]): Promise<void> {
+    if (!Array.isArray(events)) return Promise.reject(new Error("EventLog.replaceAll requires an array of events"))
+    const next = this.queue.then(() => this.writeAll(events))
     this.queue = next.then(
       () => undefined,
       () => undefined,
@@ -99,14 +151,36 @@ export class EventLog {
     await this.queue
   }
 
-  private async writeLine(event: KabanEvent): Promise<void> {
+  private async writeLines(events: KabanEvent[]): Promise<void> {
     await mkdir(dirname(this.file), { recursive: true })
+    const text = events.map((event) => JSON.stringify(event) + "\n").join("")
     const handle = await open(this.file, "a")
     try {
-      await handle.writeFile(JSON.stringify(event) + "\n", "utf8")
+      await handle.writeFile(text, "utf8")
       await handle.sync()
     } finally {
       await handle.close()
+    }
+  }
+
+  private async writeAll(events: KabanEvent[]): Promise<void> {
+    await mkdir(dirname(this.file), { recursive: true })
+    tempCounter += 1
+    const temp = join(dirname(this.file), "." + basename(this.file) + "." + process.pid + "." + tempCounter + ".tmp")
+    let handle: FileHandle | undefined
+    try {
+      handle = await open(temp, "w")
+      if (events.length > 0) {
+        await handle.writeFile(events.map((event) => JSON.stringify(event) + "\n").join(""), "utf8")
+      }
+      await handle.sync()
+      await handle.close()
+      handle = undefined
+      await renameWithRetry(temp, this.file)
+    } catch (error) {
+      if (handle) await handle.close().catch(() => undefined)
+      await unlink(temp).catch(() => undefined)
+      throw error
     }
   }
 }
