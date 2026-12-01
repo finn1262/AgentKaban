@@ -570,6 +570,37 @@ describe("KabanManager", () => {
     expect(worktrees.removed).toEqual([{ directory: worktrees.created[0].directory, force: false }])
   })
 
+  it("keeps a failed worktree for retry and sweeps it only after retention", async () => {
+    const worktrees = new FakeWorktrees()
+    const { manager, sessions, clock } = await setup({ worktrees })
+    await manager.delegate(LEAD, {
+      tasks: [{ title: "Failed", goal: "Do it", review: "none", isolation: "worktree" }],
+    })
+    await waitFor(() => sessions.prompts.length === 1)
+    const internals = manager as unknown as {
+      tick(): Promise<void>
+      runtimes: Map<string, { store: { append(input: unknown): Promise<unknown> } }>
+    }
+    const runtime = internals.runtimes.get(LEAD)
+    if (!runtime) throw new Error("board runtime missing")
+    // Store event timestamps come from wall-clock time, not the engine clock.
+    clock.current = Date.now()
+    await runtime.store.append({
+      type: "task.status",
+      actor: "engine",
+      task: "T-1",
+      data: { from: "running", to: "failed" },
+    })
+
+    // A failed task keeps its checkout for a retry, and the sweep leaves it alone.
+    await internals.tick()
+    expect(worktrees.removed).toHaveLength(0)
+
+    clock.advance(24 * 60 * 60_000 + 60_000)
+    await internals.tick()
+    expect(worktrees.removed).toEqual([{ directory: worktrees.created[0].directory, force: false }])
+  })
+
   it("does not fail done when the worktree removal fails", async () => {
     const worktrees = new FakeWorktrees()
     const { manager, sessions } = await setup({ worktrees })
