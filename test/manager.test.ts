@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
+import { IdempotencyCache } from "../src/engine/idempotency"
 import { KabanManager } from "../src/engine/manager"
 import { createVerifierRunner } from "../src/engine/verifier"
 import type {
@@ -122,6 +123,7 @@ async function setup(
     clock?: FakeClock
     agents?: AgentCatalog
     worktrees?: WorktreeHost
+    idempotencyLimit?: number
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "agentkaban-manager-"))
@@ -138,6 +140,7 @@ async function setup(
     clock,
     ...(options.agents ? { agents: options.agents } : {}),
     ...(options.worktrees ? { worktrees: options.worktrees } : {}),
+    ...(options.idempotencyLimit !== undefined ? { idempotencyLimit: options.idempotencyLimit } : {}),
   })
   await manager.start()
   return { root, manager, sessions, clock, worktrees: options.worktrees }
@@ -754,5 +757,124 @@ describe("KabanManager", () => {
     await manager.dispose()
     expect(sessions.interrupted).toEqual([sessions.created[0].id])
     expect(worktrees.removed).toEqual([{ directory: worktrees.created[0].directory, force: false }])
+
+  it("replays an idempotent call without appending a second event", async () => {
+    const { manager, sessions } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "Replay", goal: "Work", review: "none" }] })
+    await waitFor(() => sessions.prompts.length === 1)
+    await manager.halt(LEAD, { reason: "freeze dispatch" })
+
+    const eventCount = async (): Promise<number> => (await manager.events(LEAD, 1, 200)).events.length
+    const before = await eventCount()
+    const first = await manager.rpcSetPreset(LEAD, "strict", "preset-replay")
+    const afterFirst = await eventCount()
+    const replayed = await manager.rpcSetPreset(LEAD, "balanced", "preset-replay")
+    const afterReplay = await eventCount()
+
+    expect(first).toEqual({ ok: true })
+    expect(replayed).toEqual(first)
+    expect(afterFirst).toBe(before + 1)
+    expect(afterReplay).toBe(afterFirst)
+    expect((await manager.boardView(LEAD)).board.preset).toBe("strict")
+  })
+
+  it("dedupes concurrent calls that share an idempotency key", async () => {
+    const { manager, sessions } = await setup()
+    await manager.delegate(LEAD, { tasks: [{ title: "Inflight", goal: "Work", review: "none" }] })
+    await waitFor(() => sessions.prompts.length === 1)
+
+    const [left, right] = await Promise.all([
+      manager.halt(LEAD, { reason: "same", idempotency_key: "halt-once" }),
+      manager.halt(LEAD, { reason: "same", idempotency_key: "halt-once" }),
+    ])
+    expect(left).toEqual(right)
+    expect(left.ok).toBe(true)
+    const paused = (await manager.events(LEAD, 1, 200)).events.filter((event) =>
+      event.text.startsWith("board paused"),
+    )
+    expect(paused).toHaveLength(1)
+  })
+
+  it("evicts the least recently used entries and stays bounded", async () => {
+    const { manager, sessions } = await setup({ idempotencyLimit: 2 })
+    await manager.delegate(LEAD, { tasks: [{ title: "LRU", goal: "Work", review: "none" }] })
+    await waitFor(() => sessions.prompts.length === 1)
+    await manager.halt(LEAD, { reason: "freeze dispatch" })
+
+    const eventCount = async (): Promise<number> => (await manager.events(LEAD, 1, 200)).events.length
+    const start = await eventCount()
+    await manager.rpcSetPreset(LEAD, "strict", "k1")
+    await manager.rpcSetPreset(LEAD, "balanced", "k2")
+    expect(await eventCount()).toBe(start + 2)
+
+    await manager.rpcSetPreset(LEAD, "autonomous", "k1") // hit refreshes k1
+    expect(await eventCount()).toBe(start + 2)
+
+    await manager.rpcSetPreset(LEAD, "strict", "k3") // evicts k2
+    expect(await eventCount()).toBe(start + 3)
+
+    await manager.rpcSetPreset(LEAD, "balanced", "k2") // reruns after eviction
+    expect(await eventCount()).toBe(start + 4)
+
+    await manager.rpcSetPreset(LEAD, "autonomous", "k3") // still cached
+    expect(await eventCount()).toBe(start + 4)
+
+    await manager.rpcSetPreset(LEAD, "autonomous", "k1") // evicted by k2's write
+    expect(await eventCount()).toBe(start + 5)
+  })
+
+  it("clears idempotency keys only for the archived board", async () => {
+    const secondLead = "lead-session-2"
+    const { manager, sessions } = await setup()
+    const payload = (title: string) => ({
+      tasks: [{ title, goal: "Work", review: "none" as const }],
+      idempotency_key: "shared-key",
+    })
+    const first = await manager.delegate(LEAD, payload("First"))
+    const second = await manager.delegate(secondLead, payload("Second"))
+    await waitFor(() => sessions.prompts.length === 2)
+
+    await manager.leadGone(LEAD)
+    expect((await manager.boardView(LEAD)).board.status).toBe("archived")
+
+    await expect(manager.delegate(LEAD, payload("First"))).rejects.toThrow(/archived/)
+    const replay = await manager.delegate(secondLead, payload("Second"))
+    expect(replay.tasks.map((task) => task.id)).toEqual(second.tasks.map((task) => task.id))
+    expect(first.tasks).toHaveLength(1)
+    expect((await manager.boardView(secondLead)).tasks).toHaveLength(1)
+  })
+})
+
+describe("IdempotencyCache", () => {
+  it("evicts the oldest entry and refreshes hits", () => {
+    const cache = new IdempotencyCache<string>(2)
+    cache.set("a", "board", "A")
+    cache.set("b", "board", "B")
+    expect(cache.get("a")).toBe("A")
+    cache.set("c", "board", "C")
+    expect(cache.has("b")).toBe(false)
+    expect(cache.count()).toBe(2)
+    expect(cache.count("board")).toBe(2)
+    cache.set("d", "other", "D")
+    expect(cache.has("a")).toBe(false)
+    expect(cache.get("d")).toBe("D")
+  })
+
+  it("clears only the requested board's entries", () => {
+    const cache = new IdempotencyCache<number>(10)
+    cache.set("a", "one", 1)
+    cache.set("b", "one", 2)
+    cache.set("c", "two", 3)
+    cache.clearBoard("one")
+    expect(cache.size).toBe(1)
+    expect(cache.has("a")).toBe(false)
+    expect(cache.has("c")).toBe(true)
+    cache.clear()
+    expect(cache.size).toBe(0)
+  })
+
+  it("rejects a non-positive capacity", () => {
+    expect(() => new IdempotencyCache(0)).toThrow(/positive integer/)
+    expect(() => new IdempotencyCache(1.5)).toThrow(/positive integer/)
   })
 })
