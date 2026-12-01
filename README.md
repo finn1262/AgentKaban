@@ -278,10 +278,6 @@ Open the **AgentKaban** panel from the session side panel, the titlebar item, or
 
 There is no New Task button. The lead owns delegation; the UI is for monitoring and intervention.
 
-## Automation
-
-Owner pull requests are reviewed by an OpenCode agent, documented, checked, approved, and squash-merged automatically. Code merges create a patch release; add `release:minor` or `release:major` for a larger bump. Add `skip-auto-merge` to keep a pull request manual, or `skip-release` to merge without releasing. See [Repository automation](docs/automation.md) for the guardrails and manual controls.
-
 ## Development
 
 ```bash
